@@ -1,0 +1,28 @@
+# Normalize line endings across platforms
+* text=auto eol=lf
+
+# Binary assets
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.mp4 binary
+*.webm binary
+*.ttf binary
+*.woff2 binary
+*.pt binary
+*.zip binary
+
+# Keep GitHub Linguist language stats focused on core Python (src/ and tests/)
+web/** linguist-documentation
+hyperframes/** linguist-documentation
+assets/** linguist-vendored
+docs/** linguist-documentation
+skills/** linguist-documentation
+agents/** linguist-documentation
+.agents/** linguist-documentation
+.claude-plugin/** linguist-documentation
+*.svg linguist-generated=true
+*.json linguist-documentation
+uv.lock linguist-generated=true
+web/package-lock.json linguist-generated=true
