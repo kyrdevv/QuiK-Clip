@@ -5,21 +5,37 @@ from __future__ import annotations
 import json
 import math
 import mimetypes
+import os
 import re
+import sqlite3
 import subprocess
 import threading
 import time
 import webbrowser
+from collections.abc import Sequence
+from datetime import UTC, datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
+from . import mcp_telemetry, studio_config, system_status
 from .audio_decode import inspect_audio
+from .campaigns import list_campaigns, load_campaign
+from .censor import VALID_CENSOR_MODES
 from .config import Config, apply_overrides
-from .pipeline import check_environment, is_url, log_err, render_segment, run_pipeline, validate_source
-from .queue import JobQueue
+from .paths import get_version
+from .pipeline import (
+    apply_campaign_to_config,
+    check_environment,
+    is_url,
+    log_err,
+    render_segment,
+    run_pipeline,
+    validate_source,
+)
+from .queue import JobQueue, _is_pid_alive
 from .signals import probe_video
 
 VIDEO_EXTS: set[str] = {".mp4", ".mkv", ".mov", ".webm", ".ts", ".flv", ".m4v"}
@@ -28,8 +44,69 @@ _VALID_MODES: set[str] = {"greenscreen", "track", "split", "blur", "dual", "dyna
 _MAX_BODY_BYTES = 1024 * 1024
 _CHUNK_BYTES = 64 * 1024
 _HEALTH_CACHE_TTL_SEC = 30.0
+_MCP_CACHE_TTL_SEC = 5.0
+_STATUS_ENV_CACHE_TTL_SEC = 15.0
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
+_LIVE_UI_DIR = Path(__file__).resolve().parent / "data" / "live_ui"
+_LIVE_STAGES: tuple[str, ...] = (
+    "queued",
+    "probing",
+    "ingesting",
+    "analyzing",
+    "reframing",
+    "rendering",
+    "packaging",
+    "completed",
+)
+_STAGE_INDEX_MAP: dict[str, int] = {
+    "queued": 0,
+    "starting": 1,
+    "probing": 1,
+    "ingest": 2,
+    "ingesting": 2,
+    "downloading": 2,
+    "analyzing": 3,
+    "selecting": 3,
+    "detecting": 3,
+    "transcribing": 3,
+    "reframe": 4,
+    "reframing": 4,
+    "tracking": 4,
+    "render": 5,
+    "rendering": 5,
+    "encoding": 5,
+    "packaging": 6,
+    "exporting": 6,
+    "kits": 6,
+    "completed": 7,
+    "partial": 7,
+}
+_ACTIVE_STATUSES = {"queued", "running"}
+_LIVE_FALLBACK_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>QuiK-Clip Live Production Dashboard</title>
+<style>
+  body { margin:0; min-height:100vh; display:grid; place-items:center; background:#0b0d12; color:#eef2f8; font-family:Inter,system-ui,sans-serif; padding:24px; }
+  .card { max-width:520px; background:#131722; border:1px solid #232b3e; border-radius:12px; padding:24px; }
+  h1 { margin:0 0 10px; font-size:18px; }
+  p { margin:0 0 14px; color:#8a95aa; line-height:1.5; font-size:14px; }
+  code { background:#0b0d12; border:1px solid #232b3e; border-radius:5px; padding:2px 6px; color:#f59e0b; font-family:ui-monospace,monospace; }
+  a { display:inline-block; padding:8px 14px; border-radius:7px; background:#ef4444; color:#fff; text-decoration:none; font-weight:600; font-size:13px; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>Live Production Dashboard bundle not built yet</h1>
+    <p>Build the frontend bundle from the <code>web/</code> directory using <code>npm run build:live</code>, then reload this page.</p>
+    <a href="/">Back to QuiK-Clip Studio</a>
+  </div>
+</body>
+</html>
+"""
 
 
 def _is_allowed_post_origin(origin: str, host_header: str, bound_port: int) -> bool:
@@ -112,6 +189,16 @@ _MIME_OVERRIDES: dict[str, str] = {
     ".txt": "text/plain; charset=utf-8",
     ".ass": "text/plain; charset=utf-8",
     ".srt": "text/plain; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".woff2": "font/woff2",
+    ".woff": "font/woff",
+    ".ttf": "font/ttf",
+    ".map": "application/json",
+    ".webp": "image/webp",
+    ".ico": "image/x-icon",
 }
 
 
@@ -125,7 +212,9 @@ def _guess_mime(path: Path) -> str:
 
 def _normalize_mode(raw: str | None, default_mode: str) -> str | None:
     if raw is None or not str(raw).strip():
-        return _MODE_ALIASES.get(default_mode, default_mode)
+        clean_default = str(default_mode or "").strip().lower()
+        mapped_default = _MODE_ALIASES.get(clean_default, clean_default)
+        return mapped_default if mapped_default in _VALID_MODES else None
     clean = str(raw).strip().lower()
     mapped = _MODE_ALIASES.get(clean, clean)
     return mapped if mapped in _VALID_MODES else None
@@ -275,6 +364,7 @@ def _scan_recordings(config: Config) -> dict[str, Any]:
                     "name": entry.name,
                     "path": str(entry.resolve()),
                     "size": int(st.st_size),
+                    "size_mb": round(st.st_size / (1024 * 1024), 2),
                     "mtime": float(st.st_mtime),
                 },
             )
@@ -354,29 +444,384 @@ def _enrich_job_clips(payload: dict[str, Any], out_dir: Path) -> dict[str, Any]:
     return payload
 
 
+def _parse_iso_dt(raw: str | None) -> datetime | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+    except ValueError:
+        return None
+
+
+def _source_name(source: str) -> str:
+    raw = (source or "").strip()
+    if not raw:
+        return ""
+    if is_url(raw):
+        parsed = urlsplit(raw)
+        tail = unquote(parsed.path.rstrip("/").rsplit("/", 1)[-1]) if parsed.path else ""
+        if tail and parsed.query and tail.lower() == "watch":
+            return f"{tail}?{parsed.query}"
+        return tail or parsed.netloc or raw
+    return Path(raw).name or raw
+
+
+def _resolve_stage_index(stage: str, status: str, progress: float) -> int:
+    clean_stage = (stage or "").strip().lower()
+    clean_status = (status or "").strip().lower()
+    is_aborted = clean_status in ("failed", "cancelled", "interrupted")
+    if clean_stage in _STAGE_INDEX_MAP:
+        idx = _STAGE_INDEX_MAP[clean_stage]
+        return min(idx, len(_LIVE_STAGES) - 2) if is_aborted else idx
+    if clean_status in ("completed", "partial"):
+        return len(_LIVE_STAGES) - 1
+    p = max(0.0, min(1.0, float(progress)))
+    if is_aborted and (p <= 0.0 or p >= 1.0):
+        return 0
+    if p <= 0.0:
+        return 0
+    if p < 0.12:
+        return 1
+    if p < 0.22:
+        return 2
+    if p < 0.42:
+        return 3
+    if p < 0.50:
+        return 4
+    if p < 0.92:
+        return 5
+    if p < 1.0:
+        return 6
+    return len(_LIVE_STAGES) - 2 if is_aborted else len(_LIVE_STAGES) - 1
+
+
+def _extract_virality_score(clip: dict[str, Any]) -> float | None:
+    sb = clip.get("score_breakdown")
+    candidates: list[Any] = []
+    if isinstance(sb, dict):
+        candidates.append(sb.get("virality"))
+    candidates.append(clip.get("virality_score"))
+    candidates.append(clip.get("virality"))
+    for val in candidates:
+        if val is None or isinstance(val, bool):
+            continue
+        try:
+            num = float(val)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(num):
+            return round(num, 1)
+    return None
+
+
+def _compact_health(raw: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {"ok": False, "gpu": None, "nvenc": False, "ffmpeg": False}
+    hw = raw.get("hardware") if isinstance(raw.get("hardware"), dict) else {}
+    avail = hw.get("available_encoders") if isinstance(hw.get("available_encoders"), (list, tuple)) else []
+    best_enc = str(hw.get("best_encoder") or "")
+    nvenc = any("nvenc" in str(e).lower() for e in avail) or ("nvenc" in best_enc.lower())
+    if not nvenc and isinstance(raw.get("nvenc"), bool):
+        nvenc = bool(raw["nvenc"])
+    tools = raw.get("tools") if isinstance(raw.get("tools"), dict) else {}
+    ff_info = tools.get("ffmpeg")
+    if isinstance(ff_info, dict):
+        ffmpeg_ok = bool(ff_info.get("ok"))
+    elif isinstance(raw.get("ffmpeg"), bool):
+        ffmpeg_ok = bool(raw["ffmpeg"])
+    else:
+        ffmpeg_ok = bool(raw.get("ok"))
+    return {
+        "ok": bool(raw.get("ok")),
+        "gpu": raw.get("gpu") or None,
+        "nvenc": nvenc,
+        "ffmpeg": ffmpeg_ok,
+    }
+
+
+def _build_live_snapshot(server: StudioHTTPServer) -> dict[str, Any]:
+    now_dt = datetime.now(UTC)
+    self_pid = os.getpid()
+    out_dir = server.config.resolve_path(server.config.paths.output_dir).resolve()
+    rows = server.queue.list_jobs_detailed(limit=25)
+
+    recent_jobs: list[dict[str, Any]] = []
+    active_jobs: list[dict[str, Any]] = []
+    clips_feed: list[dict[str, Any]] = []
+
+    queued_count = 0
+    running_count = 0
+    completed_count = 0
+    failed_count = 0
+    cancelled_count = 0
+    total_clips_produced = 0
+    mcp_connected_pids: set[int] = set()
+
+    for row in rows:
+        params: dict[str, Any] = {}
+        raw_params = row.get("params_json")
+        if isinstance(raw_params, str) and raw_params.strip():
+            try:
+                parsed_params = json.loads(raw_params)
+                if isinstance(parsed_params, dict):
+                    params = parsed_params
+            except ValueError:
+                params = {}
+
+        owner_pid_raw = row.get("owner_pid")
+        owner_pid: int | None = int(owner_pid_raw) if owner_pid_raw is not None else None
+        owner_alive = _is_pid_alive(owner_pid)
+
+        raw_origin = params.get("origin")
+        if isinstance(raw_origin, str) and raw_origin.strip():
+            origin = raw_origin.strip().lower()
+        else:
+            ov = params.get("overrides")
+            has_ui_meta = bool(
+                params.get("ui_meta")
+                or (isinstance(ov, dict) and (ov.get("_ui") or ov.get("ui_meta")))
+            )
+            origin = "studio" if (has_ui_meta or (owner_pid is not None and owner_pid == self_pid)) else "mcp"
+
+        source = str(row.get("source") or "")
+        src_name = _source_name(source)
+        status = str(row.get("status") or "queued")
+        stage = str(row.get("stage") or status)
+        progress = round(max(0.0, min(1.0, float(row.get("progress") or 0.0))), 4)
+        eta_raw = row.get("eta_sec")
+        eta_sec = float(eta_raw) if eta_raw is not None else None
+
+        created_at = row.get("created_at")
+        updated_at = row.get("updated_at")
+        created_dt = _parse_iso_dt(created_at)
+        updated_dt = _parse_iso_dt(updated_at)
+        is_active = status in _ACTIVE_STATUSES
+        if created_dt is not None:
+            end_dt = now_dt if is_active else (updated_dt or now_dt)
+            elapsed_sec = round(max(0.0, (end_dt - created_dt).total_seconds()), 1)
+        else:
+            elapsed_sec = 0.0
+
+        enriched_clips: list[dict[str, Any]] = []
+        raw_res = row.get("result_json")
+        if isinstance(raw_res, str) and raw_res.strip():
+            try:
+                res_obj = json.loads(raw_res)
+            except ValueError:
+                res_obj = None
+            if isinstance(res_obj, dict) and isinstance(res_obj.get("clips"), list):
+                wrapper = {"result": res_obj}
+                _enrich_job_clips(wrapper, out_dir)
+                for raw_clip in res_obj["clips"]:
+                    if not isinstance(raw_clip, dict):
+                        continue
+                    clip_item = dict(raw_clip)
+                    clip_path = clip_item.get("clip")
+                    if isinstance(clip_path, str) and clip_path:
+                        clip_item["clip_name"] = Path(clip_path).name
+                        clip_item["file_url"] = f"/api/file?path={quote(str(clip_path), safe='')}"
+                    else:
+                        clip_item["clip_name"] = ""
+                        clip_item["file_url"] = ""
+                    cover_path = clip_item.get("cover")
+                    clip_item["cover_url"] = (
+                        f"/api/file?path={quote(str(cover_path), safe='')}"
+                        if isinstance(cover_path, str) and cover_path
+                        else None
+                    )
+                    srt_path = clip_item.get("srt")
+                    clip_item["srt_url"] = (
+                        f"/api/file?path={quote(str(srt_path), safe='')}"
+                        if isinstance(srt_path, str) and srt_path
+                        else None
+                    )
+                    kit_path = clip_item.get("kit_path")
+                    clip_item["kit_url"] = (
+                        f"/api/file?path={quote(str(kit_path), safe='')}"
+                        if isinstance(kit_path, str) and kit_path
+                        else None
+                    )
+                    clip_item["virality_score"] = _extract_virality_score(clip_item)
+                    enriched_clips.append(clip_item)
+
+        job_item: dict[str, Any] = {
+            "job_id": str(row["job_id"]),
+            "user_id": str(row["user_id"]),
+            "owner_pid": owner_pid,
+            "owner_alive": owner_alive,
+            "origin": origin,
+            "source": source,
+            "source_name": src_name,
+            "status": status,
+            "stage": stage,
+            "stages": list(_LIVE_STAGES),
+            "stage_index": _resolve_stage_index(stage, status, progress),
+            "progress": progress,
+            "eta_sec": eta_sec,
+            "elapsed_sec": elapsed_sec,
+            "mode": str(params.get("mode") or server.config.reframe.default_mode),
+            "max_clips": params.get("max_clips"),
+            "clips_done": len(enriched_clips),
+            "clips": enriched_clips,
+            "error": row.get("error"),
+            "created_at": created_at,
+            "updated_at": updated_at,
+        }
+        recent_jobs.append(job_item)
+        total_clips_produced += len(enriched_clips)
+
+        if is_active:
+            active_jobs.append(job_item)
+        if status == "queued":
+            queued_count += 1
+        elif status == "running":
+            running_count += 1
+        elif status == "completed":
+            completed_count += 1
+        elif status == "failed":
+            failed_count += 1
+        elif status == "cancelled":
+            cancelled_count += 1
+
+        if origin == "mcp" and owner_pid is not None and owner_alive:
+            if is_active or (updated_dt is not None and (now_dt - updated_dt).total_seconds() <= 300.0):
+                mcp_connected_pids.add(owner_pid)
+
+        if len(clips_feed) < 24:
+            for c in enriched_clips:
+                feed_item = dict(c)
+                feed_item["job_id"] = job_item["job_id"]
+                feed_item["job_status"] = status
+                feed_item["source_name"] = src_name
+                feed_item["origin"] = origin
+                feed_item["updated_at"] = updated_at
+                clips_feed.append(feed_item)
+                if len(clips_feed) >= 24:
+                    break
+
+    vir_scores = [
+        float(c["virality_score"])
+        for c in clips_feed
+        if c.get("virality_score") is not None and not isinstance(c.get("virality_score"), bool)
+    ]
+    avg_virality = round(sum(vir_scores) / len(vir_scores), 1) if vir_scores else None
+
+    health_summary = _compact_health(server.get_cached_health(refresh=False))
+    mcp_presence = server.get_mcp_presence(active_job_mcp_pids=sorted(mcp_connected_pids))
+    mcp_connected_count = max(
+        len(mcp_connected_pids),
+        int(mcp_presence.get("connected_agents") or 0),
+    )
+
+    return {
+        "ok": True,
+        "server_time": now_dt.isoformat(),
+        "version": get_version(),
+        "db_path": str(server.queue.db_path),
+        "summary": {
+            "total_jobs": len(recent_jobs),
+            "active_count": len(active_jobs),
+            "queued_count": queued_count,
+            "running_count": running_count,
+            "completed_count": completed_count,
+            "failed_count": failed_count,
+            "cancelled_count": cancelled_count,
+            "total_clips_produced": total_clips_produced,
+            "avg_virality": avg_virality,
+            "mcp_connected_count": mcp_connected_count,
+        },
+        "active_jobs": active_jobs,
+        "recent_jobs": recent_jobs,
+        "clips_feed": clips_feed,
+        "health": health_summary,
+        "mcp": mcp_presence,
+    }
+
+
+def _live_snapshot_fingerprint(snapshot: dict[str, Any]) -> str:
+    mcp = snapshot.get("mcp") if isinstance(snapshot.get("mcp"), dict) else {}
+    compact = {
+        "summary": snapshot.get("summary"),
+        "health": snapshot.get("health"),
+        "mcp": (
+            mcp.get("state"),
+            mcp.get("server_running"),
+            mcp.get("agent_connected"),
+            mcp.get("connected_agents"),
+            mcp.get("last_tool_at"),
+        ),
+        "jobs": [
+            (
+                j.get("job_id"),
+                j.get("status"),
+                j.get("stage"),
+                j.get("progress"),
+                j.get("clips_done"),
+                j.get("updated_at"),
+                j.get("error"),
+            )
+            for j in (snapshot.get("recent_jobs") or [])
+        ],
+    }
+    return json.dumps(compact, sort_keys=True)
+
+
+def _mcp_sessions_db_signature(db_path: Path) -> tuple[Any, ...] | None:
+    if not db_path.exists():
+        return None
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(str(db_path), timeout=2.0)
+        row = conn.execute(
+            """
+            SELECT
+                COUNT(*),
+                COALESCE(MAX(last_seen_at), ''),
+                COALESCE(MAX(last_tool_at), ''),
+                COALESCE(SUM(tool_call_count), 0),
+                COALESCE(GROUP_CONCAT(pid || ':' || COALESCE(transport, '')), '')
+            FROM mcp_sessions
+            """
+        ).fetchone()
+        return tuple(row) if row is not None else None
+    except sqlite3.Error:
+        return None
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 def _build_ui_queue(config: Config) -> JobQueue:
     holder: dict[str, JobQueue] = {}
 
     def _processor(payload: dict[str, Any]) -> dict[str, Any]:
         q = holder["queue"]
+        live_cfg = q.config
         job_id = str(payload["job_id"])
         raw_overrides = payload.get("overrides")
         clean_overrides = dict(raw_overrides) if isinstance(raw_overrides, dict) else {}
         ui_extra = clean_overrides.pop("_ui", None)
         ui_meta = ui_extra if isinstance(ui_extra, dict) else {}
-        cfg = apply_overrides(config, clean_overrides or None)
+        cfg, camp_profile = apply_campaign_to_config(
+            live_cfg,
+            payload.get("campaign"),
+            overrides=clean_overrides or None,
+        )
         return run_pipeline(
             source=payload["source"],
             config=cfg,
-            mode=payload.get("mode", config.reframe.default_mode),
+            mode=payload.get("mode", live_cfg.reframe.default_mode),
             max_clips=payload.get("max_clips"),
             cam_box=str(ui_meta.get("cam_box") or ""),
             logo_box=str(ui_meta.get("logo_box") or "") or None,
             clip_len=ui_meta.get("clip_len"),
             hook=str(ui_meta.get("hook") or ""),
             require_absolute_local=True,
-            export_kits=bool(payload.get("export_kits", False)),
+            export_kits=payload.get("export_kits"),
             fresh=bool(payload.get("fresh", False)),
+            chat_only=bool(payload.get("chat_only", False)),
+            campaign_profile=camp_profile,
             progress_cb=lambda st, pct, eta: q.report_progress(job_id, st, pct, eta),
             cancel_check=lambda: q.is_cancelled(job_id),
             on_process_start=lambda proc: q.register_process(job_id, proc),
@@ -404,15 +849,50 @@ class StudioHTTPServer(ThreadingHTTPServer):
         config: Config,
         queue: JobQueue,
         owns_queue: bool,
+        config_path: Path | str | None = None,
     ) -> None:
         self.config = config
+        self.config_path = studio_config.resolve_config_path(config, config_path)
         self.queue = queue
         self._owns_queue = owns_queue
         self._shutdown_lock = threading.Lock()
+        self._config_lock = threading.Lock()
         self._queue_closed = False
+        self._stop_events = threading.Event()
         self._health_cache_lock = threading.Lock()
         self._health_cache: tuple[float, dict[str, Any]] | None = None
+        self._mcp_cache_lock = threading.Lock()
+        self._mcp_cache: tuple[float, tuple[int, ...], tuple[Any, ...] | None, dict[str, Any]] | None = None
+        self._status_cache_lock = threading.Lock()
+        self._status_cache: tuple[float, dict[str, Any]] | None = None
+        self._sse_lock = threading.Lock()
+        self._sse_clients = 0
         super().__init__(server_address, handler_cls)
+
+    def update_config(self, new_cfg: Config) -> None:
+        with self._config_lock:
+            self.config = new_cfg
+            self.queue.config = new_cfg
+        with self._health_cache_lock:
+            self._health_cache = None
+        with self._mcp_cache_lock:
+            self._mcp_cache = None
+        with self._status_cache_lock:
+            self._status_cache = None
+
+    def increment_sse_clients(self) -> int:
+        with self._sse_lock:
+            self._sse_clients += 1
+            return self._sse_clients
+
+    def decrement_sse_clients(self) -> int:
+        with self._sse_lock:
+            self._sse_clients = max(0, self._sse_clients - 1)
+            return self._sse_clients
+
+    def get_sse_client_count(self) -> int:
+        with self._sse_lock:
+            return self._sse_clients
 
     def get_cached_health(self, *, refresh: bool = False) -> dict[str, Any]:
         now = time.monotonic()
@@ -425,7 +905,73 @@ class StudioHTTPServer(ThreadingHTTPServer):
             self._health_cache = (time.monotonic(), data)
         return data
 
+    def get_mcp_presence(
+        self,
+        active_job_mcp_pids: Sequence[int] = (),
+        *,
+        refresh: bool = False,
+    ) -> dict[str, Any]:
+        pids_list: list[int] = []
+        for raw_pid in active_job_mcp_pids:
+            try:
+                pid_int = int(raw_pid)
+            except (TypeError, ValueError):
+                continue
+            if pid_int > 0:
+                pids_list.append(pid_int)
+        pids_key = tuple(sorted(set(pids_list)))
+        db_sig = _mcp_sessions_db_signature(self.queue.db_path)
+        now = time.monotonic()
+        if not refresh:
+            with self._mcp_cache_lock:
+                if (
+                    self._mcp_cache is not None
+                    and (now - self._mcp_cache[0]) < _MCP_CACHE_TTL_SEC
+                    and self._mcp_cache[1] == pids_key
+                    and self._mcp_cache[2] == db_sig
+                ):
+                    return self._mcp_cache[3]
+        data = mcp_telemetry.get_mcp_presence_snapshot(
+            self.config,
+            self.queue.db_path,
+            active_job_mcp_pids=pids_key,
+            probe_http=True,
+        )
+        with self._mcp_cache_lock:
+            self._mcp_cache = (time.monotonic(), pids_key, db_sig, data)
+        return data
+
+    def _get_status_env_health(self, *, refresh: bool = False) -> dict[str, Any]:
+        now = time.monotonic()
+        if not refresh:
+            with self._status_cache_lock:
+                if self._status_cache is not None and (now - self._status_cache[0]) < _STATUS_ENV_CACHE_TTL_SEC:
+                    return self._status_cache[1]
+            with self._health_cache_lock:
+                if self._health_cache is not None and (now - self._health_cache[0]) < _STATUS_ENV_CACHE_TTL_SEC:
+                    return self._health_cache[1]
+        data = check_environment(self.config)
+        ts = time.monotonic()
+        with self._status_cache_lock:
+            self._status_cache = (ts, data)
+        with self._health_cache_lock:
+            self._health_cache = (ts, data)
+        return data
+
+    def get_cached_status(self, *, refresh: bool = False) -> dict[str, Any]:
+        env_health = self._get_status_env_health(refresh=refresh)
+        mcp_presence = self.get_mcp_presence(refresh=True)
+        return system_status.build_system_status(
+            self.config,
+            config_path=self.config_path,
+            db_path=self.queue.db_path,
+            sse_clients=self.get_sse_client_count(),
+            env_health=env_health,
+            mcp_presence=mcp_presence,
+        )
+
     def server_close(self) -> None:
+        self._stop_events.set()
         super().server_close()
         if self._owns_queue:
             with self._shutdown_lock:
@@ -523,9 +1069,28 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
             if path == "/":
                 self._send_html(_STUDIO_HTML)
                 return
+            if path in ("/live", "/dashboard"):
+                self._handle_live_index()
+                return
+            if parsed.path.startswith("/live/assets/"):
+                self._handle_live_asset(parsed.path[len("/live/assets/") :])
+                return
+            if path == "/api/live":
+                self._send_json(HTTPStatus.OK, _build_live_snapshot(self.server))
+                return
+            if path == "/api/events":
+                self._handle_events(qs)
+                return
             if path == "/api/health":
                 refresh = (qs.get("refresh") or [""])[0].strip().lower() in ("1", "true", "yes")
                 self._send_json(HTTPStatus.OK, self.server.get_cached_health(refresh=refresh))
+                return
+            if path == "/api/status":
+                refresh = (qs.get("refresh") or [""])[0].strip().lower() in ("1", "true", "yes")
+                self._send_json(HTTPStatus.OK, self.server.get_cached_status(refresh=refresh))
+                return
+            if path == "/api/config":
+                self._handle_get_config()
                 return
             if path == "/api/presets":
                 self._handle_presets()
@@ -574,6 +1139,9 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
         try:
             if not self._check_csrf():
                 return
+            if path == "/api/config":
+                self._handle_save_config()
+                return
             if path == "/api/jobs":
                 self._handle_create_job()
                 return
@@ -597,6 +1165,159 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
             return
         except Exception as exc:  # noqa: BLE001
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+
+    def _handle_live_index(self) -> None:
+        index_path = _LIVE_UI_DIR / "index.html"
+        if index_path.is_file():
+            try:
+                html = index_path.read_text(encoding="utf-8")
+            except OSError:
+                html = _LIVE_FALLBACK_HTML
+        else:
+            html = _LIVE_FALLBACK_HTML
+        self._send_html(html)
+
+    def _handle_live_asset(self, raw_rel: str) -> None:
+        rel = unquote(raw_rel or "")
+        if not rel or "\x00" in rel or rel.startswith("/") or "\\" in rel:
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Access denied"})
+            return
+        if any(part in ("..", "") for part in rel.split("/")):
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Access denied"})
+            return
+        assets_root = (_LIVE_UI_DIR / "assets").resolve()
+        try:
+            target = (assets_root / rel).resolve()
+        except OSError:
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Access denied"})
+            return
+        if not target.is_relative_to(assets_root) or target == assets_root:
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Access denied"})
+            return
+        if not target.is_file():
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Asset not found"})
+            return
+        data = target.read_bytes()
+        mime = _guess_mime(target)
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _handle_events(self, qs: dict[str, list[str]]) -> None:
+        once = (qs.get("once") or [""])[0].strip().lower() in ("1", "true", "yes")
+        self.close_connection = True
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+
+        def _emit(payload: dict[str, Any]) -> None:
+            chunk = f"event: live\ndata: {json.dumps(payload)}\n\n".encode("utf-8")
+            self.wfile.write(chunk)
+            self.wfile.flush()
+
+        self.server.increment_sse_clients()
+        try:
+            snapshot = _build_live_snapshot(self.server)
+            _emit(snapshot)
+            if once:
+                self.close_connection = True
+                return
+
+            last_fp = _live_snapshot_fingerprint(snapshot)
+            now = time.monotonic()
+            last_emit = now
+            last_activity = now
+
+            while not self.server._stop_events.is_set():
+                if self.server._stop_events.wait(0.5):
+                    break
+                now = time.monotonic()
+                snapshot = _build_live_snapshot(self.server)
+                fp = _live_snapshot_fingerprint(snapshot)
+                has_active = bool(snapshot.get("active_jobs"))
+                if fp != last_fp or (has_active and (now - last_emit) >= 2.0):
+                    _emit(snapshot)
+                    last_fp = fp
+                    last_emit = now
+                    last_activity = now
+                elif (now - last_activity) >= 10.0:
+                    self.wfile.write(b": ping\n\n")
+                    self.wfile.flush()
+                    last_activity = now
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            self.server.decrement_sse_clients()
+            self.close_connection = True
+
+    def _handle_get_config(self) -> None:
+        cfg = self.server.config
+        cfg_path = self.server.config_path
+        cfg_exists = cfg_path.is_file()
+        if cfg_path.exists():
+            cfg_writable = cfg_exists and bool(os.access(cfg_path, os.W_OK))
+        else:
+            parent = cfg_path.parent
+            while not parent.exists() and parent.parent != parent:
+                parent = parent.parent
+            cfg_writable = bool(parent.exists() and os.access(parent, os.W_OK))
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "ok": True,
+                "config_path": str(cfg_path),
+                "config_exists": cfg_exists,
+                "config_writable": cfg_writable,
+                "config": studio_config.redact_config_dict(cfg),
+                "resolved_paths": studio_config.inspect_studio_paths(cfg),
+            },
+        )
+
+    def _handle_save_config(self) -> None:
+        body, err = self._read_json_body()
+        if err is not None or body is None:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": err or "Invalid request"})
+            return
+        updates = body.get("config")
+        if not isinstance(updates, dict):
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "error": "Field 'config' must be a JSON object"},
+            )
+            return
+        create_missing_dirs = bool(body.get("create_missing_dirs", False))
+        try:
+            result = studio_config.validate_and_save_config(
+                self.server.config,
+                updates,
+                config_path=self.server.config_path,
+                create_missing_dirs=create_missing_dirs,
+            )
+        except ValueError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            return
+        except OSError as exc:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+            return
+
+        self.server.update_config(result["new_config"])
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "ok": True,
+                "saved_path": result["saved_path"],
+                "restart_required": result["restart_required"],
+                "restart_fields": result["restart_fields"],
+                "config": result["config"],
+                "resolved_paths": result["resolved_paths"],
+            },
+        )
 
     def _handle_presets(self) -> None:
         cfg = self.server.config
@@ -654,6 +1375,7 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
                     "presets": bg_presets,
                 },
                 "bg_presets": bg_presets,
+                "campaigns": list_campaigns(cfg.root_dir),
             },
         )
 
@@ -729,11 +1451,54 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": val_err})
             return
 
-        eff_mode = _normalize_mode(body.get("mode"), cfg.reframe.default_mode)
+        raw_campaign = body.get("campaign")
+        campaign = ""
+        camp_profile = None
+        if raw_campaign not in (None, ""):
+            if not isinstance(raw_campaign, str):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "campaign must be a string"})
+                return
+            campaign = raw_campaign.strip()
+            if campaign:
+                try:
+                    camp_profile = load_campaign(campaign, root_dir=cfg.root_dir)
+                except (OSError, ValueError, FileNotFoundError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+
+        censor_flag, cen_err = _parse_bool_field(body.get("censor"), "censor")
+        if cen_err is not None:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": cen_err})
+            return
+
+        censor_audio = ""
+        raw_censor_audio = body.get("censor_audio")
+        if raw_censor_audio not in (None, ""):
+            if not isinstance(raw_censor_audio, str):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": f"Invalid censor_audio '{raw_censor_audio}'. Must be one of {list(VALID_CENSOR_MODES)}"},
+                )
+                return
+            censor_audio = raw_censor_audio.strip().lower()
+            if censor_audio and censor_audio not in VALID_CENSOR_MODES:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": f"Invalid censor_audio '{censor_audio}'. Must be one of {list(VALID_CENSOR_MODES)}"},
+                )
+                return
+
+        default_mode = (
+            camp_profile.mode
+            if (camp_profile is not None and camp_profile.mode)
+            else cfg.reframe.default_mode
+        )
+        eff_mode = _normalize_mode(body.get("mode"), default_mode)
         if eff_mode is None:
+            bad_mode_val = body.get("mode") if body.get("mode") not in (None, "") else default_mode
             self._send_json(
                 HTTPStatus.BAD_REQUEST,
-                {"error": f"Invalid mode '{body.get('mode')}'. Must be one of {sorted(_VALID_MODES | set(_MODE_ALIASES))}"},
+                {"error": f"Invalid mode '{bad_mode_val}'. Must be one of {sorted(_VALID_MODES | set(_MODE_ALIASES))}"},
             )
             return
 
@@ -853,6 +1618,11 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": pz_err})
             return
 
+        chat_only_flag, co_err = _parse_bool_field(body.get("chat_only"), "chat_only")
+        if co_err is not None:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": co_err})
+            return
+
         raw_overrides = body.get("overrides")
         if raw_overrides is not None and not isinstance(raw_overrides, dict):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "overrides must be a JSON object"})
@@ -871,6 +1641,7 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
             ("bg_music", "ambient_fallback"),
             ("bg_music", "ducking"),
             ("bg_music", "presets"),
+            ("render", "watermark"),
         )
         for parent_k, child_k in nested_dict_sections:
             parent_d = overrides.get(parent_k)
@@ -943,6 +1714,27 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
                         bg_ov["enabled"] = True
             overrides["bg_music"] = bg_ov
 
+        if censor_flag is not None or censor_audio:
+            cen_ov = dict(overrides.get("censor") or {})
+            if censor_audio:
+                cen_ov["audio_mode"] = censor_audio
+                if censor_audio in ("mute", "bleep") and censor_flag is None:
+                    cen_ov["enabled"] = True
+            if censor_flag is not None:
+                cen_ov["enabled"] = bool(censor_flag)
+            overrides["censor"] = cen_ov
+
+        export_kits_flag, ek_err = _parse_bool_field(body.get("export_kits"), "export_kits")
+        if ek_err is not None:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": ek_err})
+            return
+
+        try:
+            apply_campaign_to_config(cfg, campaign or None, overrides=overrides or None)
+        except (OSError, TypeError, ValueError, FileNotFoundError) as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+
         hook = str(body.get("hook") or "").strip()
         ui_meta: dict[str, Any] = {}
         if cam_box:
@@ -967,8 +1759,11 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
             max_clips=max_clips,
             overrides=overrides or None,
             require_absolute_local=True,
-            export_kits=bool(body.get("export_kits", False)),
+            export_kits=export_kits_flag,
             fresh=bool(body.get("fresh", False)),
+            origin="studio",
+            chat_only=bool(chat_only_flag),
+            campaign=campaign,
         )
         if not res.get("ok"):
             self._send_json(HTTPStatus.BAD_REQUEST, res)
@@ -1009,11 +1804,54 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"Field 'end' ({end_sec}) must be greater than 'start' ({start_sec})"})
             return
 
-        eff_mode = _normalize_mode(body.get("mode"), cfg.reframe.default_mode)
+        raw_campaign = body.get("campaign")
+        campaign = ""
+        camp_profile = None
+        if raw_campaign not in (None, ""):
+            if not isinstance(raw_campaign, str):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "campaign must be a string"})
+                return
+            campaign = raw_campaign.strip()
+            if campaign:
+                try:
+                    camp_profile = load_campaign(campaign, root_dir=cfg.root_dir)
+                except (OSError, ValueError, FileNotFoundError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+
+        censor_flag, cen_err = _parse_bool_field(body.get("censor"), "censor")
+        if cen_err is not None:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": cen_err})
+            return
+
+        censor_audio = ""
+        raw_censor_audio = body.get("censor_audio")
+        if raw_censor_audio not in (None, ""):
+            if not isinstance(raw_censor_audio, str):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": f"Invalid censor_audio '{raw_censor_audio}'. Must be one of {list(VALID_CENSOR_MODES)}"},
+                )
+                return
+            censor_audio = raw_censor_audio.strip().lower()
+            if censor_audio and censor_audio not in VALID_CENSOR_MODES:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": f"Invalid censor_audio '{censor_audio}'. Must be one of {list(VALID_CENSOR_MODES)}"},
+                )
+                return
+
+        default_mode = (
+            camp_profile.mode
+            if (camp_profile is not None and camp_profile.mode)
+            else cfg.reframe.default_mode
+        )
+        eff_mode = _normalize_mode(body.get("mode"), default_mode)
         if eff_mode is None:
+            bad_mode_val = body.get("mode") if body.get("mode") not in (None, "") else default_mode
             self._send_json(
                 HTTPStatus.BAD_REQUEST,
-                {"error": f"Invalid mode '{body.get('mode')}'. Must be one of {sorted(_VALID_MODES | set(_MODE_ALIASES))}"},
+                {"error": f"Invalid mode '{bad_mode_val}'. Must be one of {sorted(_VALID_MODES | set(_MODE_ALIASES))}"},
             )
             return
 
@@ -1055,6 +1893,11 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
         punch_zoom, pz_err = _parse_bool_field(body.get("punch_zoom"), "punch_zoom")
         if pz_err is not None:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": pz_err})
+            return
+
+        chat_only_flag, co_err = _parse_bool_field(body.get("chat_only"), "chat_only")
+        if co_err is not None:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": co_err})
             return
 
         trim_silence, ts_err = _parse_bool_field(body.get("trim_silence"), "trim_silence")
@@ -1141,6 +1984,16 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
                         bg_ov["enabled"] = True
             overrides["bg_music"] = bg_ov
 
+        if censor_flag is not None or censor_audio:
+            cen_ov: dict[str, Any] = {}
+            if censor_audio:
+                cen_ov["audio_mode"] = censor_audio
+                if censor_audio in ("mute", "bleep") and censor_flag is None:
+                    cen_ov["enabled"] = True
+            if censor_flag is not None:
+                cen_ov["enabled"] = bool(censor_flag)
+            overrides["censor"] = cen_ov
+
         hook = str(body.get("hook") or "").strip()
         raw_cuts = str(body.get("layout_cuts") or "").strip()
         eff_layout_cuts = raw_cuts if (raw_cuts and eff_mode == "dynamic") else None
@@ -1157,7 +2010,8 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
             logo_box=logo_box or None,
             layout_cuts=eff_layout_cuts,
             overrides=overrides or None,
-            export_kits=bool(export_kits_flag) if export_kits_flag is not None else False,
+            export_kits=export_kits_flag,
+            campaign=campaign,
         )
         if not isinstance(res, dict) or res.get("error"):
             err_msg = res.get("error") if isinstance(res, dict) else "Re-render failed"
@@ -1273,6 +2127,7 @@ def create_ui_server(
     host: str = "127.0.0.1",
     port: int = 8765,
     queue: JobQueue | None = None,
+    config_path: Path | str | None = None,
 ) -> StudioHTTPServer:
     """Create a configured local Studio ThreadingHTTPServer bound strictly to (host, port)."""
     owns_queue = queue is None
@@ -1283,11 +2138,15 @@ def create_ui_server(
         config=config,
         queue=job_queue,
         owns_queue=owns_queue,
+        config_path=config_path,
     )
 
 
 def shutdown_ui_server(server: ThreadingHTTPServer) -> None:
     """Cleanly stop a running UI server thread and close its socket and owned JobQueue."""
+    stop_ev = getattr(server, "_stop_events", None)
+    if isinstance(stop_ev, threading.Event):
+        stop_ev.set()
     try:
         server.shutdown()
     except Exception:  # noqa: BLE001
@@ -1300,9 +2159,10 @@ def serve_ui(
     host: str = "127.0.0.1",
     port: int = 8765,
     open_browser: bool = False,
+    config_path: Path | str | None = None,
 ) -> None:
     """Start the local Studio Web UI server and block until interrupted."""
-    server = create_ui_server(config, host=host, port=port)
+    server = create_ui_server(config, host=host, port=port, config_path=config_path)
     bound_host, bound_port = server.server_address[:2]
     url = f"http://{bound_host}:{bound_port}"
     log_err(f"[studio] QuiK-Clip Studio running at {url}")
@@ -1610,9 +2470,12 @@ _STUDIO_HTML = r"""<!doctype html>
       <span>DROPZONE // QUIK-CLIP STUDIO</span>
       <small>LOCAL NLE</small>
     </div>
-    <div id="healthPill" class="health-pill">
-      <span class="dot"></span>
-      <span id="healthText">Checking GPU &amp; FFmpeg...</span>
+    <div class="row">
+      <a href="/live" class="btn btn-amber" style="text-decoration:none;">Live Production Monitor</a>
+      <div id="healthPill" class="health-pill">
+        <span class="dot"></span>
+        <span id="healthText">Checking GPU &amp; FFmpeg...</span>
+      </div>
     </div>
   </header>
 
@@ -2674,6 +3537,7 @@ _STUDIO_HTML = r"""<!doctype html>
 
   // Boot
   Promise.all([loadHealth(), loadPresets(), loadRecordings(), loadJobs()]);
+  setInterval(loadJobs, 3000);
 })();
 </script>
 </body>

@@ -1,0 +1,31 @@
+{
+  "name": "example_bounty",
+  "description": "Creator bounty campaign template with strict 20-45s duration bounds, universal safe zone, profanity mute censor, and standardized attribution copy.",
+  "watermark": null,
+  "hashtags": [
+    "#shorts",
+    "#gaming",
+    "#clips",
+    "#bounty"
+  ],
+  "max_hashtags": 4,
+  "post_description": "Clipped for the creator bounty campaign.",
+  "post_extra_lines": [
+    "Clipped by {handle} | Original stream: {credit}"
+  ],
+  "handle": "@dropzoneclips",
+  "min_duration_sec": 20.0,
+  "max_duration_sec": 45.0,
+  "clip_len_sec": 30.0,
+  "strict_duration": true,
+  "censor": {
+    "enabled": true,
+    "audio_mode": "mute"
+  },
+  "mode": "split",
+  "caption_style": "wordpop",
+  "safe_zone": "universal",
+  "bg_preset": "chill_ukulele",
+  "export_kits": true,
+  "overrides": {}
+}

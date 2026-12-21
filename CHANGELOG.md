@@ -3,6 +3,28 @@
 All notable changes to **QuiK-Clip** (`quik-clip-mcp` / `dropzone_clipper`) are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [3.4.0] - 2026-12-21
+
+### Added
+- **Profanity / Brand-Safety Censor (`censor.py`, `render.py`, `publish_kit.py`, `config.py`, `pipeline.py`)**:
+  - New `censor` config section (`enabled`, `mask_text`, `audio_mode`, `reject_profane_hooks`, `extra_words`, `allowlist`, `bleep_hz`, `pad_sec`) plus CLI (`--censor`, `--censor-audio none|mute|bleep`) and MCP (`censor`, `censor_audio` on `submit_clip_job` and `render_segment`) overrides.
+  - Pure stdlib word-boundary Scunthorpe-safe masking across auto-derived hooks, kinetic `.ass` captions, `.srt` subtitles, `.post.txt` copy, `.edl`, `.fcpxml`, and `.meta.json`.
+  - Pre-ducking FFmpeg audio splice (`build_audio_censor_filter`) supporting clean mute or `1000 Hz` bleep replacement on profane word windows (`pad_sec` configurable).
+- **Reusable Campaign / Bounty Profiles (`campaigns.py`, `paths.py`, `campaigns/example_bounty.json`, `render.py`, `mcp_server.py`)**:
+  - Named campaign JSON profiles discovered across `QUIK_CLIP_CAMPAIGNS_DIR`, `~/.config/quik-clip/campaigns`, `<data_root>/campaigns`, and bundled `data/campaigns/` (`example_bounty.json`), selectable via `--campaign <name>` (`detect`, `run`, `outputs`, `watch`) and MCP `campaign` parameter (`detect_highlights`, `submit_clip_job`, `render_segment`).
+  - Sponsor PNG watermark overlay (`render.watermark` / `build_watermark_filter` with position, scale, opacity, and margins), campaign hashtag/CTA/handle templates, `detection.strict_duration` bounds enforcement (`enforce_strict_duration`) with a `--trim-silence` minimum-duration floor guard, and remote MCP SSRF/path override hardening.
+- **LLM Hook & Story-Setup Pass (`llm_hooks.py`, `publish_kit.py`, `config.py`, `pipeline.py`)**:
+  - New `llm` config section (`enabled`, `base_url`, `model`, `timeout_sec`, `max_tokens`, `trim_setup`) with local Ollama / `QUIK_CLIP_LLM_BASE_URL` (+ `QUIK_CLIP_LLM_TIMEOUT`) OpenAI-compatible support, `--no-llm-hooks` CLI opt-out, and reasoning `<think>` tag stripping.
+  - Incorporates summarized Twitch chat reactions (`summarize_chat_reactions`), curiosity-hook anti-fragment validation (`validate_curiosity_hook`), single-line `story_setup` generation (`{setup}` placeholder in `.post.txt` and persisted in `.meta.json`), and bounded `llm.trim_setup` lead-in trimming.
+- **Clip Detection Quality, 2-Stage Funnel & CUDA Whisper (`signals.py`, `selector.py`, `pipeline.py`, `config.py`, `pyproject.toml`)**:
+  - Expanded comedy/shock chat & transcript tokens, cold-start `burst_z` fix, intro/greeting/giveaway dampening, and silence short-circuiting.
+  - Thread-safe `faster-whisper` model cache, Linux `x86_64` `nvidia-cublas-cu12>=12.4` dependency + runtime preload for CUDA Whisper, and `asr.probe_model="auto"` fast stage-1 probing.
+  - 2-stage oversample funnel with DMCA-muted/dead-air gating, post-ASR window tightening, anti-filler `compute_dialogue_quality` candidate ranking, and true VOD absolute timestamps persisted in `.meta.json`.
+- **Unified 3-Tab Localhost Dashboard & Settings/Status (`studio_config.py`, `mcp_telemetry.py`, `system_status.py`, `ui_server.py`, `mcp_server.py`, `web/src/live/**` -> `data/live_ui/`)**:
+  - Unified `#live` (Live Production), `#studio` (Studio Workbench), and `#settings` (Settings & Status) SPA served at `/live` (classic `GET /` Studio preserved).
+  - Cross-process SQLite WAL MCP agent presence & tool-activity telemetry (`mcp_telemetry.py`) instrumented across all 12 MCP tools.
+  - Validated live-reloading `GET/POST /api/config` settings editor (`studio_config.py`, with redacted secrets) and 16-component `GET /api/status` system health matrix (`system_status.py`).
+
 ## [3.3.0] - 2026-12-07
 
 ### Added

@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import ctypes
 import gc
 import json
 import math
 import os
 import re
 import shutil
+import site
 import subprocess
 import sys
+import threading
 import wave
 from collections import Counter
 from collections.abc import Sequence
@@ -857,6 +860,154 @@ def merge_subwords(words: list[WordTiming]) -> list[WordTiming]:
     return merged
 
 
+_WHISPER_CACHE_LOCK = threading.Lock()
+_WHISPER_MODEL_CACHE: dict[tuple[str, str, str], tuple[Any, threading.Lock]] = {}
+_WHISPER_CUDA_BROKEN: bool = False
+_CUDA_LIBS_PRELOADED: bool = False
+
+_CUDA_PRELOAD_REL_PATHS: tuple[str, ...] = (
+    "nvidia/cublas/lib/libcublasLt.so.12",
+    "nvidia/cublas/lib/libcublas.so.12",
+    "nvidia/cudnn/lib/libcudnn_ops.so.9",
+    "nvidia/cudnn/lib/libcudnn_cnn.so.9",
+    "nvidia/cudnn/lib/libcudnn.so.9",
+)
+
+
+def _is_cuda_runtime_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return "libcublas" in msg or "cublas" in msg or "cuda" in msg
+
+
+def _preload_cuda_libs() -> list[str]:
+    """Preload pip-bundled CUDA shared libraries via RTLD_GLOBAL on Linux (idempotent)."""
+    global _CUDA_LIBS_PRELOADED
+    if not sys.platform.startswith("linux"):
+        return []
+    with _WHISPER_CACHE_LOCK:
+        if _CUDA_LIBS_PRELOADED:
+            return []
+        _CUDA_LIBS_PRELOADED = True
+
+        search_roots: list[Path] = []
+        seen_roots: set[Path] = set()
+
+        def _add_root(raw: str | Path | None) -> None:
+            if not raw:
+                return
+            try:
+                p = Path(raw).resolve()
+            except OSError:
+                return
+            if p not in seen_roots and p.is_dir():
+                seen_roots.add(p)
+                search_roots.append(p)
+
+        try:
+            for sp in site.getsitepackages():
+                _add_root(sp)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            _add_root(site.getusersitepackages())
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            import ctranslate2
+
+            ct2_file = getattr(ctranslate2, "__file__", None)
+            if ct2_file:
+                _add_root(Path(ct2_file).resolve().parent.parent)
+        except Exception:  # noqa: BLE001
+            pass
+
+        loaded: list[str] = []
+        for rel in _CUDA_PRELOAD_REL_PATHS:
+            for root in search_roots:
+                so_path = root / rel
+                if not so_path.is_file():
+                    continue
+                try:
+                    ctypes.CDLL(str(so_path), mode=ctypes.RTLD_GLOBAL)
+                    loaded.append(str(so_path))
+                    break
+                except OSError:
+                    pass
+        return loaded
+
+
+def resolve_effective_whisper_device(device: str, compute_type: str) -> tuple[str, str]:
+    """Resolve Whisper (device, compute_type), respecting sticky CUDA->CPU fallback state."""
+    dev, ct = resolve_whisper_device(device, compute_type)
+    with _WHISPER_CACHE_LOCK:
+        if dev == "cuda" and _WHISPER_CUDA_BROKEN:
+            return "cpu", "int8"
+    return dev, ct
+
+
+def release_whisper_cache() -> None:
+    """Clear cached WhisperModel instances and reset sticky CUDA fallback state."""
+    global _WHISPER_CUDA_BROKEN, _CUDA_LIBS_PRELOADED
+    with _WHISPER_CACHE_LOCK:
+        _WHISPER_MODEL_CACHE.clear()
+        _WHISPER_CUDA_BROKEN = False
+        _CUDA_LIBS_PRELOADED = False
+    gc.collect()
+
+
+def _load_whisper_model_instance(
+    whisper_model_cls: Any,
+    model_size: str,
+    device: str,
+    compute_type: str,
+) -> Any:
+    try:
+        return whisper_model_cls(
+            model_size,
+            device=device,
+            compute_type=compute_type,
+            local_files_only=True,
+        )
+    except TypeError as exc:
+        msg = str(exc)
+        if "local_files_only" in msg or "unexpected keyword" in msg:
+            return whisper_model_cls(model_size, device=device, compute_type=compute_type)
+        raise
+    except RuntimeError as exc:
+        if _is_cuda_runtime_error(exc):
+            raise
+        return whisper_model_cls(
+            model_size,
+            device=device,
+            compute_type=compute_type,
+            local_files_only=False,
+        )
+    except Exception:  # noqa: BLE001
+        return whisper_model_cls(
+            model_size,
+            device=device,
+            compute_type=compute_type,
+            local_files_only=False,
+        )
+
+
+def _get_or_load_whisper_model(
+    whisper_model_cls: Any,
+    model_size: str,
+    device: str,
+    compute_type: str,
+) -> tuple[Any, threading.Lock]:
+    key = (model_size, device, compute_type)
+    with _WHISPER_CACHE_LOCK:
+        cached = _WHISPER_MODEL_CACHE.get(key)
+        if cached is not None:
+            return cached
+        model = _load_whisper_model_instance(whisper_model_cls, model_size, device, compute_type)
+        entry = (model, threading.Lock())
+        _WHISPER_MODEL_CACHE[key] = entry
+        return entry
+
+
 def transcribe_audio(
     wav_path: Path,
     model_size: str = "large-v3-turbo",
@@ -869,8 +1020,8 @@ def transcribe_audio(
     hotwords: Sequence[str] = (),
     initial_prompt: str | None = None,
 ) -> list[WordTiming]:
-    """Run faster-whisper with Silero VAD, hotword biasing, and glossary post-correction, then free VRAM."""
-    from faster_whisper import WhisperModel
+    """Run faster-whisper with Silero VAD, hotword biasing, glossary post-correction, and process-wide model cache."""
+    global _WHISPER_CUDA_BROKEN
 
     if asr_config is not None:
         if not asr_config.enabled:
@@ -882,12 +1033,22 @@ def transcribe_audio(
         no_speech_threshold = asr_config.no_speech_threshold
         avg_logprob_min = asr_config.avg_logprob_min
 
-    device, compute_type = resolve_whisper_device(device, compute_type)
-    clean_hotwords = [h.strip() for h in hotwords if isinstance(h, str) and h.strip()]
-
     audio_np, _ = _load_wav_float32(wav_path)
+    if (
+        audio_np.size == 0
+        or float(np.sqrt(np.mean(audio_np ** 2))) < 1e-4
+        or float(np.max(np.abs(audio_np))) < 1e-3
+    ):
+        return []
+
+    from faster_whisper import WhisperModel
+
+    device, compute_type = resolve_effective_whisper_device(device, compute_type)
+    if device == "cuda":
+        _preload_cuda_libs()
+
+    clean_hotwords = [h.strip() for h in hotwords if isinstance(h, str) and h.strip()]
     words: list[WordTiming] = []
-    model = None
 
     def _run_transcribe(active_model: Any) -> list[Any]:
         kwargs: dict[str, Any] = {
@@ -929,55 +1090,54 @@ def transcribe_audio(
             return list(segments_iter)
 
     try:
-        try:
-            model = WhisperModel(model_size, device=device, compute_type=compute_type)
+        model, infer_lock = _get_or_load_whisper_model(WhisperModel, model_size, device, compute_type)
+        with infer_lock:
             segments = _run_transcribe(model)
-        except RuntimeError as exc:
-            if device == "cuda" and ("libcublas" in str(exc) or "cublas" in str(exc).lower() or "cuda" in str(exc).lower()):
-                if model is not None:
-                    del model
-                    model = None
-                gc.collect()
-                model = WhisperModel(model_size, device="cpu", compute_type="int8")
+    except RuntimeError as exc:
+        if device == "cuda" and _is_cuda_runtime_error(exc):
+            with _WHISPER_CACHE_LOCK:
+                _WHISPER_CUDA_BROKEN = True
+                _WHISPER_MODEL_CACHE.pop((model_size, device, compute_type), None)
+            gc.collect()
+            model, infer_lock = _get_or_load_whisper_model(WhisperModel, model_size, "cpu", "int8")
+            with infer_lock:
                 segments = _run_transcribe(model)
+        else:
+            raise
+
+    for seg in segments:
+        if getattr(seg, "no_speech_prob", 0.0) > no_speech_threshold:
+            continue
+        if getattr(seg, "avg_logprob", 0.0) < avg_logprob_min:
+            continue
+        for w in seg.words or []:
+            raw_text = w.word
+            text = raw_text.strip()
+            if not text:
+                continue
+            w_start = round(float(w.start), 3)
+            w_end = round(float(w.end), 3)
+            w_prob = round(float(w.probability), 3)
+            if (
+                words
+                and not raw_text.startswith((" ", "\t", "\n"))
+                and (w_start - words[-1].end) <= 0.15
+            ):
+                prev = words[-1]
+                words[-1] = WordTiming(
+                    start=prev.start,
+                    end=max(prev.end, w_end),
+                    word=prev.word + text,
+                    prob=round(min(prev.prob, w_prob), 3),
+                )
             else:
-                raise
-        for seg in segments:
-            if getattr(seg, "no_speech_prob", 0.0) > no_speech_threshold:
-                continue
-            if getattr(seg, "avg_logprob", 0.0) < avg_logprob_min:
-                continue
-            for w in seg.words or []:
-                raw_text = w.word
-                text = raw_text.strip()
-                if not text:
-                    continue
-                w_start = round(float(w.start), 3)
-                w_end = round(float(w.end), 3)
-                w_prob = round(float(w.probability), 3)
-                if (
-                    words
-                    and not raw_text.startswith((" ", "\t", "\n"))
-                    and (w_start - words[-1].end) <= 0.15
-                ):
-                    prev = words[-1]
-                    words[-1] = WordTiming(
-                        start=prev.start,
-                        end=max(prev.end, w_end),
-                        word=prev.word + text,
-                        prob=round(min(prev.prob, w_prob), 3),
-                    )
-                else:
-                    words.append(WordTiming(
-                        start=w_start,
-                        end=w_end,
-                        word=text,
-                        prob=w_prob,
-                    ))
-    finally:
-        if model is not None:
-            del model
-        gc.collect()
+                words.append(WordTiming(
+                    start=w_start,
+                    end=w_end,
+                    word=text,
+                    prob=w_prob,
+                ))
+
     merged = merge_subwords(words)
     if clean_hotwords:
         merged = correct_transcript_words(merged, clean_hotwords)
@@ -1250,9 +1410,11 @@ HYPE_EMOTE_TOKENS: frozenset[str] = frozenset({
     "xdd", "w", "ww", "www", "l", "lll",
     "nooo", "noooo", "clip", "clipit", "clipped",
     "clutch", "insane", "crazy", "goat", "cooked", "wtf",
-    "lmaooo", "lmfao", "lmao", "bruh", "nahhh", "aintnoway",
+    "lmaooo", "lmfao", "lmao", "bruh", "bruhh", "nahhh", "aintnoway",
+    "lol", "loll", "loool", "omfg", "crying", "screaming", "dead",
+    "huh", "wait", "ayo",
     "cinema", "peak",
-    "💀", "😭", "🔥", "😂", "🤯", "😱", "🗣️", "🐐",
+    "💀", "😭", "🔥", "😂", "🤣", "🤯", "😱", "🗣️", "🐐",
 })
 
 BOT_AUTHORS: frozenset[str] = frozenset({
@@ -1262,6 +1424,14 @@ BOT_AUTHORS: frozenset[str] = frozenset({
 
 _HYPE_WORD_TOKENS: frozenset[str] = frozenset(tok for tok in HYPE_EMOTE_TOKENS if tok.isascii())
 _HYPE_EMOJI_TOKENS: tuple[str, ...] = tuple(tok for tok in HYPE_EMOTE_TOKENS if not tok.isascii())
+_REACTION_TOKENS: frozenset[str] = frozenset({
+    "lol", "loll", "loool", "lmao", "lmfao", "lul", "lulw", "kekw", "omegalul",
+    "icant", "wtf", "omfg", "aintnoway", "monkas", "pog", "pogu", "pogchamp",
+    "clip", "clipit", "clipped", "crying", "screaming", "dead", "ayo",
+    "😂", "🤣", "💀", "😭", "🤯", "😱",
+})
+_REACTION_WORD_TOKENS: frozenset[str] = frozenset(tok for tok in _REACTION_TOKENS if tok.isascii())
+_REACTION_EMOJI_TOKENS: tuple[str, ...] = tuple(tok for tok in _REACTION_TOKENS if not tok.isascii())
 _WORD_RE = re.compile(r"[a-z0-9]+")
 _MULTI_PUNCT_RE = re.compile(r"(!{3,}|\?{3,})$")
 _CLIP_CALL_TOKENS: frozenset[str] = frozenset({"clip", "clipit", "clipped"})
@@ -1274,6 +1444,8 @@ _STRETCHED_HYPE_RE = re.compile(
     r"no{3,}|"
     r"w{3,}|"
     r"l{3,}|"
+    r"lo{2,}l+|"
+    r"lol{2,}|"
     r"lmf?ao{2,}|"
     r"a?(?:ha){2,}h*|"
     r"bro{3,}|"
@@ -1288,8 +1460,41 @@ _STRETCHED_HYPE_RE = re.compile(
     r"bru{2,}h+|"
     r"bru+h{2,}|"
     r"kekw{2,}|"
-    r"lulw{2,}"
+    r"lulw{2,}|"
+    r"hu{2,}h+|"
+    r"wha+t{2,}|"
+    r"ay+o{2,}|"
+    r"sh+i+t{2,}|"
+    r"da+mn+"
     r")$",
+    re.IGNORECASE,
+)
+_STRETCHED_REACTION_RE = re.compile(
+    r"^(?:"
+    r"lo{2,}l+|"
+    r"lol{2,}|"
+    r"lmf?ao{2,}|"
+    r"a?(?:ha){2,}h*|"
+    r"wt+f{2,}|"
+    r"omg{2,}|"
+    r"pog{3,}|"
+    r"kekw{2,}|"
+    r"lulw{2,}|"
+    r"no{3,}|"
+    r"hu{2,}h+|"
+    r"wha+t{2,}|"
+    r"ay+o{2,}|"
+    r"sh+i+t{2,}|"
+    r"da+mn+"
+    r")$",
+    re.IGNORECASE,
+)
+_GREETING_OR_BEG_RE = re.compile(
+    r"(?:"
+    r"\b(?:yo+|hi|hey|hello|sup|what'?s\s+up|wsg|first|i\s+was\s+here|early|welcome)\b|"
+    r"\b(?:pls\s+me+|please\s+me+|gimme|give\s+me|me{2,}|where'?s\s+my\s+money|paypal|cashapp|venmo|drop\s+link)\b|"
+    r"^(?:[1-4]|yes|no|y|n|a|b|c|d|true|false)$"
+    r")",
     re.IGNORECASE,
 )
 _SIGNOFF_PHRASE_RE = re.compile(
@@ -1553,16 +1758,16 @@ def _analyze_chat_message(
     text: str,
     emote_count: int = 0,
     bits: int = 0,
-) -> tuple[float, bool, bool, bool]:
-    """Return (weight, is_hype, is_clip_call, is_signoff) for a non-bot chat message."""
+) -> tuple[float, bool, bool, bool, bool, bool]:
+    """Return (weight, is_hype, is_clip_call, is_signoff, is_reaction, is_greeting) for a non-bot chat message."""
     stripped = text.strip()
     eff_emotes = max(0, int(emote_count))
     eff_bits = max(0, int(bits))
     if not stripped and eff_emotes == 0 and eff_bits < 100:
-        return 1.0, False, False, False
+        return 1.0, False, False, False, False, False
 
     if stripped and _is_signoff_message(stripped):
-        return 0.25, False, False, True
+        return 0.25, False, False, True, False, False
 
     tokens = _WORD_RE.findall(stripped.lower()) if stripped else []
     hype_hits = sum(
@@ -1580,6 +1785,12 @@ def _analyze_chat_message(
             or any(tok in _CLIP_CALL_TOKENS for tok in tokens)
         )
     )
+    is_reaction = bool(
+        is_clip
+        or any(tok in _REACTION_WORD_TOKENS or _STRETCHED_REACTION_RE.match(tok) for tok in tokens)
+        or (stripped and any(em in stripped for em in _REACTION_EMOJI_TOKENS))
+    )
+    is_greeting = bool(stripped and _GREETING_OR_BEG_RE.search(stripped))
     has_punct_hype = bool(_MULTI_PUNCT_RE.search(stripped)) if stripped else False
     is_caps = _is_all_caps_shout(stripped) if stripped else False
 
@@ -1609,7 +1820,7 @@ def _analyze_chat_message(
         bits_bonus = 1.5 if eff_bits >= 500 else 1.0
         weight = min(5.0, max(weight + bits_bonus, 2.5))
 
-    return weight, is_hype, is_clip, False
+    return weight, is_hype, is_clip, False, is_reaction, is_greeting
 
 
 def _score_chat_message(
@@ -1618,7 +1829,7 @@ def _score_chat_message(
     bits: int = 0,
 ) -> tuple[float, bool]:
     """Return (weight, is_hype) for a non-bot chat message."""
-    weight, is_hype, _, _ = _analyze_chat_message(text, emote_count=emote_count, bits=bits)
+    weight, is_hype, *_ = _analyze_chat_message(text, emote_count=emote_count, bits=bits)
     return weight, is_hype
 
 
@@ -1632,8 +1843,8 @@ def compute_chat_bins(
         return []
     bin_sec = max(1.0, float(bin_sec))
 
-    # Tuple: (t, weight, is_hype, author, is_clip_call, is_signoff)
-    entries: list[tuple[float, float, bool, str, bool, bool]] = []
+    # Tuple: (t, weight, is_hype, author, is_clip_call, is_signoff, is_reaction, is_greeting)
+    entries: list[tuple[float, float, bool, str, bool, bool, bool, bool]] = []
     for item in offsets:
         if isinstance(item, dict):
             author = str(item.get("author", "") or "").strip().lower()
@@ -1653,21 +1864,21 @@ def compute_chat_bins(
             emote_count = int(raw_ec) if isinstance(raw_ec, (int, float)) and not isinstance(raw_ec, bool) else 0
             raw_bits = item.get("bits", item.get("bits_spent", 0))
             bits = int(raw_bits) if isinstance(raw_bits, (int, float)) and not isinstance(raw_bits, bool) else 0
-            weight, is_hype, is_clip, is_signoff = _analyze_chat_message(
+            weight, is_hype, is_clip, is_signoff, is_reaction, is_greeting = _analyze_chat_message(
                 text,
                 emote_count=emote_count,
                 bits=bits,
             )
-            entries.append((t, weight, is_hype, author, is_clip, is_signoff))
+            entries.append((t, weight, is_hype, author, is_clip, is_signoff, is_reaction, is_greeting))
         elif isinstance(item, (int, float)) and not isinstance(item, bool):
             t = float(item)
             if t >= 0.0:
-                entries.append((t, 1.0, False, "", False, False))
+                entries.append((t, 1.0, False, "", False, False, False, False))
 
     if not entries:
         return []
 
-    max_t = max(t for t, _, _, _, _, _ in entries)
+    max_t = max(t for t, _, _, _, _, _, _, _ in entries)
     total_dur = max(duration or 0.0, max_t + bin_sec)
     n_bins = max(1, int(np.ceil(total_dur / bin_sec)))
     raw_counts = np.zeros(n_bins, dtype=np.int32)
@@ -1675,11 +1886,13 @@ def compute_chat_bins(
     hype_counts = np.zeros(n_bins, dtype=np.int32)
     clip_calls = np.zeros(n_bins, dtype=np.int32)
     signoff_counts = np.zeros(n_bins, dtype=np.int32)
+    reaction_counts = np.zeros(n_bins, dtype=np.int32)
+    greeting_counts = np.zeros(n_bins, dtype=np.int32)
     author_bin_counts: list[dict[str, int]] = [{} for _ in range(n_bins)]
     author_bin_clip_seen: list[set[str]] = [set() for _ in range(n_bins)]
     authored_msg_counts = np.zeros(n_bins, dtype=np.int32)
 
-    for t, weight, is_hype, author, is_clip, is_signoff in entries:
+    for t, weight, is_hype, author, is_clip, is_signoff, is_reaction, is_greeting in entries:
         idx = min(n_bins - 1, max(0, int(t // bin_sec)))
         eff_weight = weight
         if author:
@@ -1693,6 +1906,10 @@ def compute_chat_bins(
             hype_counts[idx] += 1
         if is_signoff:
             signoff_counts[idx] += 1
+        if is_reaction:
+            reaction_counts[idx] += 1
+        if is_greeting:
+            greeting_counts[idx] += 1
         if is_clip:
             if author:
                 if author not in author_bin_clip_seen[idx]:
@@ -1709,28 +1926,44 @@ def compute_chat_bins(
 
     lookback = 6
     outro_start_t = max(0.0, total_dur - 90.0)
+    intro_end_t = min(90.0, total_dur * 0.03) if total_dur >= 600.0 else 0.0
     bins: list[dict[str, float]] = []
     for idx in range(n_bins):
         cnt = int(raw_counts[idx])
         w_cnt = float(weighted_counts[idx])
         h_cnt = int(hype_counts[idx])
         s_cnt = int(signoff_counts[idx])
+        r_cnt = int(reaction_counts[idx])
+        g_cnt = int(greeting_counts[idx])
         u_authors = len(author_bin_counts[idx])
         c_calls = int(clip_calls[idx])
         hype_ratio = (h_cnt / cnt) if cnt > 0 else 0.0
         signoff_ratio = (s_cnt / cnt) if cnt > 0 else 0.0
+        reaction_ratio = r_cnt / max(1, cnt)
+        greeting_ratio = g_cnt / max(1, cnt)
 
         global_z = max(0.0, (w_cnt - med) / global_scale) if cnt > 0 else 0.0
 
         raw_burst_z = 0.0
         if idx > 0 and cnt > 0:
             win = weighted_counts[max(0, idx - lookback) : idx]
-            local_med = float(np.median(win))
+            sparse_win = int(np.count_nonzero(win)) < 2
+            raw_local_med = float(np.median(win))
+            cold_start = sparse_win or (idx < lookback)
+            local_med = max(raw_local_med, med) if cold_start else raw_local_med
             if w_cnt > local_med:
-                local_mad = float(np.median(np.abs(win - local_med)))
+                local_mad = float(np.median(np.abs(win - raw_local_med)))
                 local_std = float(np.std(win))
                 raw_local_scale = (1.4826 * local_mad) if local_mad > 1e-6 else local_std
-                local_scale = max(raw_local_scale, 2.0, 0.25 * local_med)
+                if cold_start:
+                    cold_floor = (
+                        global_scale
+                        if (sparse_win or mad > 1e-6 or raw_local_med < 0.5 * med)
+                        else 0.0
+                    )
+                    local_scale = max(raw_local_scale, cold_floor, 2.0, 0.25 * local_med)
+                else:
+                    local_scale = max(raw_local_scale, 2.0, 0.25 * local_med)
                 raw_burst_z = max(0.0, (w_cnt - local_med) / local_scale)
 
         diversity = 1.0
@@ -1742,12 +1975,19 @@ def compute_chat_bins(
 
         burst_z = raw_burst_z * diversity
         clip_boost = min(2.5, 0.75 * c_calls) * diversity
-        z = max(0.0, max(global_z * diversity, 0.85 * burst_z) + clip_boost) if cnt > 0 else 0.0
+        reaction_bonus = (min(1.0, reaction_ratio * 1.2) * diversity) if burst_z >= 2.0 else 0.0
+        z = max(0.0, max(global_z * diversity, 1.05 * burst_z) + clip_boost + reaction_bonus) if cnt > 0 else 0.0
 
         bin_t = idx * bin_sec
         if signoff_ratio >= 0.45 or (bin_t >= outro_start_t and signoff_ratio >= 0.25):
             burst_z *= 0.2
             z *= 0.2
+        if greeting_ratio >= 0.45 or (intro_end_t > 0.0 and bin_t < intro_end_t and greeting_ratio >= 0.25):
+            burst_z *= 0.2
+            z *= 0.2
+        if intro_end_t > 0.0 and bin_t < intro_end_t and c_calls < 2 and reaction_ratio < 0.35:
+            burst_z *= 0.35
+            z *= 0.35
 
         bins.append({
             "t": round(bin_t, 2),
@@ -1759,6 +1999,8 @@ def compute_chat_bins(
             "signoff_count": s_cnt,
             "signoff_ratio": round(signoff_ratio, 3),
             "hype_ratio": round(hype_ratio, 3),
+            "reaction_ratio": round(reaction_ratio, 3),
+            "greeting_ratio": round(greeting_ratio, 3),
             "burst_z": round(burst_z, 3),
             "z": round(z, 3),
         })

@@ -1,0 +1,18 @@
+.rb-animated-content {
+  will-change: transform, opacity;
+  transition-property: transform, opacity;
+  transition-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.rb-animated-content--visible {
+  will-change: auto;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rb-animated-content {
+    opacity: 1 !important;
+    transform: none !important;
+    transition: none !important;
+    will-change: auto;
+  }
+}

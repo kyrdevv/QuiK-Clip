@@ -62,11 +62,13 @@
     "hook_fallback": "WAIT FOR IT",
     "hook_max_chars": 34,
     "snap_to_sentence": true,
-    "voice_bookmarks_enabled": true
+    "voice_bookmarks_enabled": true,
+    "strict_duration": false
   },
   "asr": {
     "enabled": true,
     "model": "large-v3-turbo",
+    "probe_model": "auto",
     "device": "auto",
     "compute_type": "int8_float16",
     "vad_filter": true,
@@ -246,7 +248,15 @@
     "trim_silence": false,
     "min_silence_sec": 0.7,
     "sfx_enabled": false,
-    "sfx_preset": "subtle"
+    "sfx_preset": "subtle",
+    "watermark": {
+      "path": "",
+      "position": "top-right",
+      "scale": 0.18,
+      "opacity": 0.85,
+      "margin_x": 36,
+      "margin_y": 120
+    }
   },
   "queue": {
     "db_path": "./work/dropzone_jobs.db",
@@ -268,5 +278,23 @@
     "allowed_hosts": [],
     "allowed_origins": [],
     "api_keys": {}
+  },
+  "censor": {
+    "enabled": false,
+    "mask_text": true,
+    "audio_mode": "mute",
+    "reject_profane_hooks": true,
+    "extra_words": [],
+    "allowlist": [],
+    "bleep_hz": 1000,
+    "pad_sec": 0.03
+  },
+  "llm": {
+    "enabled": true,
+    "base_url": "",
+    "model": "",
+    "timeout_sec": 15.0,
+    "max_tokens": 256,
+    "trim_setup": false
   }
 }

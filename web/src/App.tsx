@@ -6,6 +6,7 @@ import { HeroSection } from './components/HeroSection';
 import { MetricsAndStack } from './components/MetricsAndStack';
 import { SuggestedWorkflowSection } from './components/SuggestedWorkflowSection';
 import { ReframeModesSection } from './components/ReframeModesSection';
+import { LiveProductionWalkthrough } from './components/LiveProductionWalkthrough';
 import { StudioAndObsSection } from './components/StudioAndObsSection';
 import { PipelineSection } from './components/PipelineSection';
 import { QuickstartMcpSection } from './components/QuickstartMcpSection';
@@ -23,6 +24,7 @@ const NAV_LINKS = [
   { label: 'Overview', href: '#overview' },
   { label: 'Workflow', href: '#workflow' },
   { label: 'Modes', href: '#modes' },
+  { label: 'Dashboard', href: '#live-walkthrough' },
   { label: 'Studio', href: '#studio' },
   { label: 'Pipeline', href: '#pipeline' },
   { label: 'MCP', href: '#mcp' },
@@ -33,6 +35,7 @@ const SECTION_IDS = [
   'overview',
   'workflow',
   'modes',
+  'live-walkthrough',
   'studio',
   'pipeline',
   'mcp',
@@ -174,7 +177,7 @@ export default function App() {
                   href={item.href}
                   onClick={() => setActiveHref(item.href)}
                   aria-current={active ? 'location' : undefined}
-                  className={`inline-flex min-h-[44px] items-center rounded-md px-3 text-sm transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-primary ${
+                  className={`inline-flex min-h-[44px] items-center whitespace-nowrap rounded-md px-2.5 text-sm transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-primary lg:px-3 ${
                     active
                       ? 'font-medium text-text-primary'
                       : 'text-text-secondary hover:text-text-primary'
@@ -270,6 +273,8 @@ export default function App() {
         <SuggestedWorkflowSection />
         <SectionDotDivider />
         <ReframeModesSection onPreviewInMonitor={handlePreviewInMonitor} />
+        <SectionDotDivider />
+        <LiveProductionWalkthrough />
         <SectionDotDivider />
         <StudioAndObsSection />
         <SectionDotDivider />

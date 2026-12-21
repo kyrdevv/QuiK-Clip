@@ -1,0 +1,17 @@
+.rb-blur-text {
+  display: inline-flex;
+  flex-wrap: wrap;
+}
+
+.rb-blur-text__token {
+  display: inline-block;
+  will-change: transform, filter, opacity;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rb-blur-text__token {
+    filter: none !important;
+    opacity: 1 !important;
+    transform: none !important;
+  }
+}

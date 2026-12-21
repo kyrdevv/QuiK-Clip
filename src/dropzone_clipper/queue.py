@@ -7,6 +7,7 @@ import os
 import sqlite3
 import subprocess
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -14,11 +15,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .config import Config, apply_overrides
-from .pipeline import PipelineCancelledError, run_pipeline, validate_source
+from .config import Config
+from .pipeline import PipelineCancelledError, apply_campaign_to_config, run_pipeline, validate_source
 
 TERMINAL_STATUSES = {"completed", "failed", "cancelled", "partial", "interrupted"}
 DEFAULT_POLL_AFTER_SEC = 3
+_CANCEL_DB_CHECK_INTERVAL_SEC = 0.4
 
 
 def _utc_now() -> str:
@@ -77,6 +79,7 @@ class JobQueue:
         self._executor = ThreadPoolExecutor(max_workers=self._max_workers, thread_name_prefix="dz-worker")
         self._lock = threading.Lock()
         self._cancel_events: dict[str, threading.Event] = {}
+        self._last_cancel_db_check: dict[str, float] = {}
         self._active_procs: dict[str, set[subprocess.Popen[Any]]] = {}
         self._partial_clips: dict[str, list[dict[str, Any]]] = {}
         self._has_legacy_tier_col = False
@@ -142,7 +145,6 @@ class JobQueue:
                         f"""
                         UPDATE jobs
                         SET status = 'interrupted',
-                            stage = 'interrupted',
                             error = COALESCE(error, 'Interrupted by server restart'),
                             eta_sec = NULL,
                             updated_at = ?
@@ -156,9 +158,38 @@ class JobQueue:
             conn.close()
 
     def is_cancelled(self, job_id: str) -> bool:
+        now = time.monotonic()
         with self._lock:
             ev = self._cancel_events.get(job_id)
-            return bool(ev and ev.is_set())
+            if ev is not None and ev.is_set():
+                return True
+            last_chk = self._last_cancel_db_check.get(job_id)
+            if last_chk is not None and (now - last_chk) < _CANCEL_DB_CHECK_INTERVAL_SEC:
+                return False
+            self._last_cancel_db_check[job_id] = now
+
+        try:
+            conn = self._connect()
+            try:
+                row = conn.execute("SELECT status FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            return False
+
+        if row is not None and row["status"] == "cancelled":
+            procs_to_kill: list[subprocess.Popen[Any]] = []
+            with self._lock:
+                ev = self._cancel_events.get(job_id)
+                if ev is None:
+                    ev = threading.Event()
+                    self._cancel_events[job_id] = ev
+                ev.set()
+                procs_to_kill = list(self._active_procs.get(job_id, set()))
+            for proc in procs_to_kill:
+                self._terminate_proc(proc)
+            return True
+        return False
 
     def register_process(self, job_id: str, proc: subprocess.Popen[Any]) -> None:
         should_kill = False
@@ -239,15 +270,22 @@ class JobQueue:
 
     def _default_processor(self, payload: dict[str, Any]) -> dict[str, Any]:
         job_id = str(payload["job_id"])
-        cfg = apply_overrides(self.config, payload.get("overrides"))
+        cfg, camp_profile = apply_campaign_to_config(
+            self.config,
+            payload.get("campaign"),
+            overrides=payload.get("overrides"),
+            allow_file_path=bool(payload.get("allow_campaign_file_path", True)),
+        )
         return run_pipeline(
             source=payload["source"],
             config=cfg,
             mode=payload.get("mode", "greenscreen"),
             max_clips=payload.get("max_clips"),
             require_absolute_local=True,
-            export_kits=bool(payload.get("export_kits", False)),
+            export_kits=payload.get("export_kits"),
             fresh=bool(payload.get("fresh", False)),
+            chat_only=bool(payload.get("chat_only", False)),
+            campaign_profile=camp_profile,
             progress_cb=lambda st, pct, eta: self.report_progress(job_id, st, pct, eta),
             cancel_check=lambda: self.is_cancelled(job_id),
             on_process_start=lambda proc: self.register_process(job_id, proc),
@@ -263,8 +301,12 @@ class JobQueue:
         max_clips: int | None = None,
         overrides: dict[str, Any] | None = None,
         require_absolute_local: bool = True,
-        export_kits: bool = False,
+        export_kits: bool | None = None,
         fresh: bool = False,
+        origin: str = "cli",
+        chat_only: bool = False,
+        campaign: str = "",
+        allow_campaign_file_path: bool = True,
     ) -> dict[str, Any]:
         ok, err = validate_source(source, require_absolute_local=require_absolute_local)
         if not ok:
@@ -280,6 +322,9 @@ class JobQueue:
                 "overrides": overrides,
                 "export_kits": export_kits,
                 "fresh": fresh,
+                "origin": origin,
+                "chat_only": bool(chat_only),
+                "campaign": str(campaign or "").strip(),
             }
         )
 
@@ -319,6 +364,9 @@ class JobQueue:
             "overrides": overrides,
             "export_kits": export_kits,
             "fresh": fresh,
+            "chat_only": bool(chat_only),
+            "campaign": str(campaign or "").strip(),
+            "allow_campaign_file_path": bool(allow_campaign_file_path),
         }
         self._executor.submit(self._run_job, job_id, payload)
         return {
@@ -334,23 +382,33 @@ class JobQueue:
         self,
         job_id: str,
         status: str,
-        progress: float,
+        progress: float | None = None,
         result_json: str | None = None,
         error: str | None = None,
         stage: str | None = None,
         eta_sec: float | None = None,
+        *,
+        preserve_stage: bool = False,
     ) -> None:
+        stage_val = None if preserve_stage else (stage or status)
+        progress_val = None if preserve_stage else progress
         with self._lock:
             conn = self._connect()
             try:
                 conn.execute(
                     """
                     UPDATE jobs
-                    SET status = ?, stage = ?, progress = ?, eta_sec = ?, result_json = ?, error = ?, updated_at = ?
+                    SET status = ?,
+                        stage = COALESCE(?, stage),
+                        progress = COALESCE(?, progress),
+                        eta_sec = ?,
+                        result_json = COALESCE(?, result_json),
+                        error = ?,
+                        updated_at = ?
                     WHERE job_id = ?
                       AND status NOT IN ('cancelled', 'completed', 'failed', 'partial', 'interrupted')
                     """,
-                    (status, stage or status, progress, eta_sec, result_json, error, _utc_now(), job_id),
+                    (status, stage_val, progress_val, eta_sec, result_json, error, _utc_now(), job_id),
                 )
                 conn.commit()
             finally:
@@ -418,11 +476,11 @@ class JobQueue:
                 self._update_job(
                     job_id,
                     "failed",
-                    1.0,
+                    None,
                     result_json=json.dumps(result) if result.get("clips") else None,
                     error=str(result["error"]),
-                    stage="failed",
-                    eta_sec=0.0,
+                    eta_sec=None,
+                    preserve_stage=True,
                 )
             elif isinstance(result, dict) and result.get("status") == "partial":
                 errs = result.get("errors") or []
@@ -451,10 +509,11 @@ class JobQueue:
             if self.is_cancelled(job_id):
                 self._finalize_cancelled(job_id)
             else:
-                self._update_job(job_id, "failed", 1.0, error=str(exc), stage="failed", eta_sec=0.0)
+                self._update_job(job_id, "failed", None, error=str(exc), eta_sec=None, preserve_stage=True)
         finally:
             with self._lock:
                 self._cancel_events.pop(job_id, None)
+                self._last_cancel_db_check.pop(job_id, None)
                 self._active_procs.pop(job_id, None)
                 self._partial_clips.pop(job_id, None)
 
@@ -468,11 +527,11 @@ class JobQueue:
         self._update_job(
             job_id,
             "cancelled",
-            1.0,
+            None,
             result_json=res_json,
             error="Cancelled by user",
-            stage="cancelled",
-            eta_sec=0.0,
+            eta_sec=None,
+            preserve_stage=True,
         )
 
     def cancel_job(self, job_id: str, user_id: str | None = None) -> dict[str, Any]:
@@ -494,10 +553,8 @@ class JobQueue:
         procs_to_kill: list[subprocess.Popen[Any]] = []
         with self._lock:
             ev = self._cancel_events.get(job_id)
-            if ev is None:
-                ev = threading.Event()
-                self._cancel_events[job_id] = ev
-            ev.set()
+            if ev is not None:
+                ev.set()
             procs_to_kill = list(self._active_procs.get(job_id, set()))
 
         for proc in procs_to_kill:
@@ -522,6 +579,15 @@ class JobQueue:
         if row is None:
             return {"error": f"Job not found: {job_id}"}
         result = json.loads(row["result_json"]) if row["result_json"] else None
+        params: dict[str, Any] = {}
+        raw_params = row["params_json"] if "params_json" in row.keys() else None
+        if isinstance(raw_params, str) and raw_params.strip():
+            try:
+                parsed_params = json.loads(raw_params)
+                if isinstance(parsed_params, dict):
+                    params = parsed_params
+            except ValueError:
+                params = {}
         status = row["status"]
         poll_after = 0 if status in TERMINAL_STATUSES else DEFAULT_POLL_AFTER_SEC
         return {
@@ -534,6 +600,7 @@ class JobQueue:
             "progress": row["progress"],
             "eta_sec": row["eta_sec"],
             "poll_after_sec": poll_after,
+            "params": params,
             "result": result,
             "error": row["error"],
             "created_at": row["created_at"],
@@ -562,6 +629,21 @@ class JobQueue:
             "ok": True,
             "jobs": [dict(r) for r in rows],
         }
+
+    def list_jobs_detailed(self, limit: int = 25) -> list[dict[str, Any]]:
+        """Return up to `limit` newest job rows with full metadata for Live Production monitoring."""
+        lim = max(1, min(100, int(limit)))
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT job_id, user_id, source, status, stage, progress, eta_sec, "
+                "params_json, owner_pid, result_json, error, created_at, updated_at "
+                "FROM jobs ORDER BY created_at DESC LIMIT ?",
+                (lim,),
+            ).fetchall()
+        finally:
+            conn.close()
+        return [dict(r) for r in rows]
 
     def shutdown(self, wait: bool = True) -> None:
         if not wait:

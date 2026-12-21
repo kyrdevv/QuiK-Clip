@@ -82,8 +82,27 @@ export function QuickstartMcpSection() {
             </h2>
           </div>
           <p className="max-w-sm text-sm leading-[1.55] text-text-secondary">
-            Ships as one relocatable wheel with bundled fonts and catalog, supporting stdio,
-            Streamable HTTP, and SSE transports.
+            Auto-launches the unified 3-Tab Dashboard (
+            <code translate="no" className="font-mono text-xs text-text-primary">
+              #live
+            </code>
+            ,{' '}
+            <code translate="no" className="font-mono text-xs text-text-primary">
+              #studio
+            </code>
+            ,{' '}
+            <code translate="no" className="font-mono text-xs text-text-primary">
+              #settings
+            </code>
+            ) at{' '}
+            <code translate="no" className="font-mono text-xs text-text-primary">
+              127.0.0.1:3000/live
+            </code>{' '}
+            (opt-out{' '}
+            <code translate="no" className="font-mono text-xs text-text-primary">
+              --no-ui
+            </code>
+            ) with shared SQLite WAL across agents, plus stdio, Streamable HTTP, and SSE.
           </p>
         </div>
 

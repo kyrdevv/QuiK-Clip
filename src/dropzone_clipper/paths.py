@@ -17,7 +17,7 @@ from pathlib import Path
 
 PACKAGE_DIST_NAME = "quik-clip-mcp"
 LEGACY_DIST_NAME = "dropzone-clipper"
-FALLBACK_VERSION = "3.3.0"
+FALLBACK_VERSION = "3.4.0"
 
 
 def get_version() -> str:
@@ -211,3 +211,29 @@ def resolve_hyperframes_bin(root_dir: Path) -> tuple[Path | None, Path | None]:
         return Path(global_bin).resolve(), None
 
     return None, None
+
+
+def resolve_campaign_dirs(root_dir: Path | None = None) -> list[Path]:
+    """Return campaign profile search directories in priority order (deduplicated)."""
+    candidates: list[Path] = []
+
+    env_dir = (os.environ.get("QUIK_CLIP_CAMPAIGNS_DIR") or "").strip()
+    if env_dir:
+        candidates.append(Path(env_dir).expanduser().resolve())
+
+    xdg_cfg = (os.environ.get("XDG_CONFIG_HOME") or "").strip()
+    cfg_base = Path(xdg_cfg).expanduser() if xdg_cfg else (Path.home() / ".config")
+    candidates.append((cfg_base / "quik-clip" / "campaigns").resolve())
+
+    base_root = Path(root_dir).expanduser().resolve() if root_dir is not None else get_data_root()
+    candidates.append((base_root / "campaigns").resolve())
+
+    candidates.append((Path(__file__).resolve().parent / "data" / "campaigns").resolve())
+
+    seen: set[Path] = set()
+    out: list[Path] = []
+    for cand in candidates:
+        if cand not in seen:
+            seen.add(cand)
+            out.append(cand)
+    return out

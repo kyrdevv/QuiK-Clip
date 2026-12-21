@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
-import { ArrowRight, Check, Copy, Scan, Terminal } from 'lucide-react';
+import { ArrowRight, Check, Copy, LayoutDashboard, Scan, Terminal } from 'lucide-react';
 import {
+  DecryptedText,
   GradientText,
   Magnet,
   ShinyText,
@@ -155,7 +156,7 @@ export function HeroSection({ modeId, onModeChange }: HeroSectionProps) {
               delay={1.8}
               className="text-xs font-medium"
             >
-              Local Studio UI, OBS Watcher &amp; 12-tool FastMCP
+              3-Tab Localhost UI, Brand Censor, Campaigns &amp; 12-tool MCP
             </ShinyText>
           </div>
 
@@ -172,8 +173,12 @@ export function HeroSection({ modeId, onModeChange }: HeroSectionProps) {
           </h1>
 
           <p className="mt-5 max-w-xl text-base leading-[1.58] text-text-secondary sm:text-lg">
-            Scores chat and audio spikes, reframes facecams at 60 Hz, burns word-synced karaoke
-            captions, and exports ready-to-post Publish Kits directly on your own GPU.
+            Ranks moments with a 2-stage oversample funnel, DMCA/dead-air gate, and LLM curiosity
+            hooks, reframes facecams at 60 Hz, monitors progress in the 3-tab{' '}
+            <code translate="no" className="font-mono text-sm text-text-primary">
+              /live
+            </code>{' '}
+            dashboard, and exports brand-safe Publish Kits on your own GPU.
           </p>
 
           <div className="mt-7 flex flex-wrap items-center gap-3">
@@ -194,11 +199,23 @@ export function HeroSection({ modeId, onModeChange }: HeroSectionProps) {
             </Magnet>
 
             <a
-              href="#mcp"
+              href="#live-walkthrough"
               className="btn-secondary inline-flex h-11 min-h-[44px] items-center gap-2 rounded-lg px-4 text-sm font-medium focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-primary"
             >
+              <LayoutDashboard
+                className="h-4 w-4 shrink-0 text-verified-text"
+                strokeWidth={1.75}
+                aria-hidden="true"
+              />
+              <span>Explore 3-Tab Dashboard</span>
+            </a>
+
+            <a
+              href="#mcp"
+              className="inline-flex h-11 min-h-[44px] items-center gap-1.5 rounded-lg px-2.5 text-sm font-medium text-text-secondary transition-colors duration-150 hover:text-text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-primary"
+            >
               <span>Quickstart &amp; MCP</span>
-              <ArrowRight className="h-4 w-4 shrink-0 text-text-secondary" strokeWidth={1.75} aria-hidden="true" />
+              <ArrowRight className="h-4 w-4 shrink-0 text-text-muted" strokeWidth={1.75} aria-hidden="true" />
             </a>
 
             <span className="sr-only" role="status" aria-live="polite">
@@ -233,12 +250,18 @@ export function HeroSection({ modeId, onModeChange }: HeroSectionProps) {
             borderColor="var(--color-border-hover)"
             className="w-full p-2.5 shadow-[0_24px_64px_-20px_var(--color-shadow-deep)]"
           >
-            <div className="mb-2 flex items-center justify-between px-1">
+            <div className="mb-2 flex items-center justify-between gap-2 px-1">
               <span className="font-mono text-xs font-medium text-text-secondary">
-                9:16 Master Preview
+                9:16 Master
               </span>
-              <span className="font-mono text-xs tabular text-text-muted">
-                {activeMode.framing.outputResolution}
+              <span translate="no" className="font-mono text-xs tabular text-text-muted">
+                <DecryptedText
+                  text={`${activeMode.cliFlag} (${activeMode.framing.outputResolution})`}
+                  animateOn="change"
+                  speed={18}
+                  className="text-text-muted"
+                  encryptedClassName="text-text-secondary"
+                />
               </span>
             </div>
 

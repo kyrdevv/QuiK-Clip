@@ -1011,3 +1011,306 @@ def test_non_saturating_curve_non_contiguous_eff_clip_len_and_duration_none_forw
     assert len(cands_no_dur) == 1
     assert cands_no_dur[0].end == pytest.approx(107.9)
     assert cands_no_dur[0].score == pytest.approx(8.0)
+
+
+# ---------------------------------------------------------------------------
+# 5. Auto long-Twitch-VOD chat fast-path, cache reuse & chat_only forwarding
+# ---------------------------------------------------------------------------
+
+
+def _write_sample_twitch_chat(path: Path, streamer: str = "moistcr1tikal", spike_t: float = 120.0) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    comments = [
+        {
+            "content_offset_seconds": float(i * 60 + 5),
+            "commenter": {"display_name": f"base_{i}"},
+            "message": {"body": "chilling"},
+        }
+        for i in range(40)
+    ]
+    for k in range(30):
+        comments.append(
+            {
+                "content_offset_seconds": spike_t + k * 0.2,
+                "commenter": {"display_name": f"hype_{k}"},
+                "message": {"body": "CLIP THAT KEKW OMEGALUL"},
+            }
+        )
+    path.write_text(
+        json.dumps({"streamer": {"name": streamer}, "comments": comments}),
+        encoding="utf-8",
+    )
+
+
+def test_long_twitch_vod_auto_chat_fast_path_cache_reuse_and_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import dropzone_clipper.pipeline as pipeline_mod
+    from dropzone_clipper.config import Config, apply_overrides
+
+    cfg = apply_overrides(
+        Config(root_dir=tmp_path),
+        {"asr": {"enabled": False}, "reframe": {"default_mode": "blur"}},
+    )
+    vod_id = "2943959037"
+    vod_url = f"https://www.twitch.tv/videos/{vod_id}"
+    fake_seg = tmp_path / "seg.mp4"
+    fake_seg.write_bytes(b"fake-mp4")
+    expected_bins = [{"t": 1.0, "db": -10.0, "centroid": 1400.0, "voice_ratio": 0.7}]
+
+    # 1. Long Twitch VOD (>= 1800s) auto-activates fast-path and reuses cached *[v{id}].chat.json
+    wdir_long = tmp_path / "w_long"
+    odir_long = tmp_path / "o_long"
+    cached_v_chat = wdir_long / "ingest" / f"Huge Stream [v{vod_id}].chat.json"
+    _write_sample_twitch_chat(cached_v_chat)
+
+    def _forbid_ingest(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("ingest_audio_and_chat must NOT be called when long Twitch fast-path succeeds")
+
+    monkeypatch.setattr(pipeline_mod, "ingest_audio_and_chat", _forbid_ingest)
+    monkeypatch.setattr(pipeline_mod, "find_twitch_downloader_cli", lambda: None)
+    monkeypatch.setattr(
+        pipeline_mod,
+        "probe_url_metadata",
+        lambda *_a, **_kw: {
+            "id": vod_id,
+            "channel": "moistcr1tikal",
+            "extractor_key": "TwitchVod",
+            "duration": 13860.0,  # 3.85h
+        },
+    )
+    monkeypatch.setattr(pipeline_mod, "download_video_section", lambda *_a, **_kw: fake_seg)
+    monkeypatch.setattr(pipeline_mod, "has_audio_stream", lambda _p: True)
+    monkeypatch.setattr(pipeline_mod.subprocess, "run", lambda *_a, **_kw: subprocess.CompletedProcess([], 0))
+    monkeypatch.setattr(pipeline_mod, "compute_audio_bins", lambda _wav: expected_bins)
+
+    captured_audio_bins: list[Any] = []
+
+    def _fake_render_one(**kwargs: Any) -> dict[str, Any]:
+        captured_audio_bins.append(kwargs.get("audio_bins"))
+        return {"clip": str(kwargs["out_mp4"]), "start": 0.0, "end": 30.0, "score": 60.0, "virality": 75.0}
+
+    monkeypatch.setattr(pipeline_mod, "_render_one_clip", _fake_render_one)
+
+    res_long = pipeline_mod.run_pipeline(
+        vod_url,
+        cfg,
+        mode="blur",
+        max_clips=1,
+        no_asr=True,
+        work_dir=wdir_long,
+        output_dir=odir_long,
+    )
+    assert res_long.get("ok") is True
+    assert len(res_long.get("clips") or []) == 1
+    assert captured_audio_bins and captured_audio_bins[0] == expected_bins
+    stderr_out = capsys.readouterr().err
+    assert "long Twitch VOD" in stderr_out
+    assert "zero-download chat-burst fast-path" in stderr_out
+
+    # 2. Long Twitch VOD falls back gracefully to ingest_audio_and_chat when chat resolution fails
+    wdir_fb = tmp_path / "w_fb"
+    odir_fb = tmp_path / "o_fb"
+    fake_wav = tmp_path / "full_audio.wav"
+    fake_wav.write_bytes(b"RIFF")
+    ingest_calls: list[str] = []
+
+    def _fake_ingest(url: str, _out: Path) -> dict[str, Any]:
+        ingest_calls.append(url)
+        return {"audio_path": fake_wav, "info_json": None, "chat_path": None, "duration": 13860.0}
+
+    monkeypatch.setattr(pipeline_mod, "ingest_audio_and_chat", _fake_ingest)
+    monkeypatch.setattr(pipeline_mod, "find_twitch_downloader_cli", lambda: None)
+    monkeypatch.setattr(
+        pipeline_mod,
+        "load_or_extract_signals",
+        lambda **_kw: (VideoMeta(width=0, height=0, fps=0.0, duration=13860.0), [], [], []),
+    )
+    monkeypatch.setattr(pipeline_mod, "_select_candidates", lambda **_kw: [])
+
+    res_fb = pipeline_mod.run_pipeline(
+        vod_url,
+        cfg,
+        mode="blur",
+        max_clips=1,
+        no_asr=True,
+        work_dir=wdir_fb,
+        output_dir=odir_fb,
+    )
+    assert res_fb.get("ok") is True
+    assert ingest_calls == [vod_url]
+    assert "falling back to full audio+chat ingest" in capsys.readouterr().err
+
+
+def test_short_twitch_vod_stays_on_default_path_unless_chat_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import dropzone_clipper.pipeline as pipeline_mod
+    from dropzone_clipper.config import Config, apply_overrides
+
+    cfg = apply_overrides(
+        Config(root_dir=tmp_path),
+        {"asr": {"enabled": False}, "reframe": {"default_mode": "blur"}},
+    )
+    vod_id = "1122334455"
+    vod_url = f"https://www.twitch.tv/videos/{vod_id}"
+    wdir = tmp_path / "w_short"
+    odir = tmp_path / "o_short"
+    _write_sample_twitch_chat(wdir / "ingest" / f"short_{vod_id}_vod.chat.json", spike_t=80.0)
+    fake_wav = tmp_path / "short.wav"
+    fake_wav.write_bytes(b"RIFF")
+    fake_seg = tmp_path / "short_seg.mp4"
+    fake_seg.write_bytes(b"fake-mp4")
+
+    ingest_calls: list[str] = []
+
+    def _fake_ingest(url: str, _out: Path) -> dict[str, Any]:
+        ingest_calls.append(url)
+        return {"audio_path": fake_wav, "info_json": None, "chat_path": None, "duration": 600.0}
+
+    monkeypatch.setattr(
+        pipeline_mod,
+        "probe_url_metadata",
+        lambda *_a, **_kw: {
+            "id": vod_id,
+            "channel": "moistcr1tikal",
+            "extractor_key": "TwitchVod",
+            "duration": 600.0,  # < 1800s
+        },
+    )
+    monkeypatch.setattr(pipeline_mod, "ingest_audio_and_chat", _fake_ingest)
+    monkeypatch.setattr(
+        pipeline_mod,
+        "load_or_extract_signals",
+        lambda **_kw: (VideoMeta(width=0, height=0, fps=0.0, duration=600.0), [], [], []),
+    )
+    monkeypatch.setattr(pipeline_mod, "_select_candidates", lambda **_kw: [])
+
+    # Default chat_only=False on short VOD -> uses ingest_audio_and_chat
+    res_default = pipeline_mod.run_pipeline(
+        vod_url,
+        cfg,
+        mode="blur",
+        max_clips=1,
+        no_asr=True,
+        work_dir=wdir,
+        output_dir=odir,
+    )
+    assert res_default.get("ok") is True
+    assert ingest_calls == [vod_url]
+
+    # Explicit chat_only=True on short VOD -> skips ingest_audio_and_chat and reuses *{id}*.chat.json cache
+    ingest_calls.clear()
+    monkeypatch.setattr(pipeline_mod, "find_twitch_downloader_cli", lambda: None)
+    monkeypatch.setattr(pipeline_mod, "download_video_section", lambda *_a, **_kw: fake_seg)
+    monkeypatch.setattr(pipeline_mod, "has_audio_stream", lambda _p: False)
+    monkeypatch.setattr(
+        pipeline_mod,
+        "_render_one_clip",
+        lambda **kwargs: {"clip": str(kwargs["out_mp4"]), "start": 0.0, "end": 30.0, "score": 55.0, "virality": 70.0},
+    )
+
+    res_chat_only = pipeline_mod.run_pipeline(
+        vod_url,
+        cfg,
+        mode="blur",
+        max_clips=1,
+        chat_only=True,
+        no_asr=True,
+        work_dir=wdir,
+        output_dir=odir,
+    )
+    assert res_chat_only.get("ok") is True
+    assert ingest_calls == []
+    assert len(res_chat_only.get("clips") or []) == 1
+
+
+def test_chat_only_forwarded_through_queue_mcp_and_ui_server(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import urllib.request
+
+    import dropzone_clipper.mcp_server as mcp_mod
+    import dropzone_clipper.queue as queue_mod
+    import dropzone_clipper.ui_server as ui_mod
+    from dropzone_clipper.config import Config, QueueConfig
+    from dropzone_clipper.queue import JobQueue
+    from dropzone_clipper.ui_server import create_ui_server, shutdown_ui_server
+
+    cfg = Config(root_dir=tmp_path, queue=QueueConfig(db_path=str(tmp_path / "jobs.db"), max_workers=1))
+    vod_url = "https://www.twitch.tv/videos/2943959037"
+
+    # 1. JobQueue persists chat_only in params_json and forwards to run_pipeline via _default_processor
+    seen_pipeline_calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        queue_mod,
+        "run_pipeline",
+        lambda **kwargs: (seen_pipeline_calls.append(kwargs) or {"ok": True, "clips": []}),
+    )
+    q = JobQueue(cfg)
+    try:
+        enq = q.enqueue(vod_url, user_id="u1", chat_only=True)
+        assert enq.get("ok") is True
+        q.shutdown(wait=True)
+        rows = q.list_jobs_detailed(limit=5)
+        params = json.loads(rows[0]["params_json"])
+        assert params["chat_only"] is True
+        assert seen_pipeline_calls and seen_pipeline_calls[0]["chat_only"] is True
+    finally:
+        q.shutdown(wait=True)
+
+    # 2. MCP submit_clip_job forwards chat_only=True to JobQueue.enqueue
+    mcp_payloads: list[dict[str, Any]] = []
+    q_mcp = JobQueue(
+        Config(root_dir=tmp_path, queue=QueueConfig(db_path=str(tmp_path / "mcp.db"), max_workers=1)),
+        processor=lambda p: (mcp_payloads.append(dict(p)) or {"ok": True, "clips": []}),
+    )
+    try:
+        server = mcp_mod.build_server(cfg, queue=q_mcp)
+
+        async def _call() -> Any:
+            res = await server.call_tool("submit_clip_job", {"source": vod_url, "chat_only": True})
+            return res.structured_content if hasattr(res, "structured_content") and res.structured_content is not None else res[1]
+
+        out = asyncio.run(_call())
+        assert out.get("ok") is True
+        q_mcp.shutdown(wait=True)
+        assert mcp_payloads and mcp_payloads[0]["chat_only"] is True
+    finally:
+        q_mcp.shutdown(wait=True)
+
+    # 3. Studio UI POST /api/jobs parses chat_only and _build_ui_queue forwards it to run_pipeline
+    import threading
+
+    ui_calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        ui_mod,
+        "run_pipeline",
+        lambda **kwargs: (ui_calls.append(kwargs) or {"ok": True, "clips": []}),
+    )
+    ui_cfg = Config(root_dir=tmp_path, queue=QueueConfig(db_path=str(tmp_path / "ui.db"), max_workers=1))
+    httpd = create_ui_server(ui_cfg, host="127.0.0.1", port=0)
+    ui_thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    ui_thread.start()
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{httpd.server_port}/api/jobs",
+            data=json.dumps({"source": vod_url, "chat_only": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            assert resp.status == 202
+            body = json.loads(resp.read().decode("utf-8"))
+            assert body.get("ok") is True
+        httpd.queue.shutdown(wait=True)
+        assert ui_calls and ui_calls[0]["chat_only"] is True
+    finally:
+        shutdown_ui_server(httpd)
+        ui_thread.join(timeout=2.0)
+

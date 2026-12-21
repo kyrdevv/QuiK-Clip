@@ -10,6 +10,8 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
+from .censor import censor_text
+from .config import CensorConfig
 from .render import detect_credit_platform
 from .signals import probe_video
 
@@ -376,11 +378,13 @@ def _render_post_template(
     credit: str,
     platform: str,
     handle: str,
+    setup: str = "",
 ) -> str:
-    """Safely substitute {hook}/{credit}/{platform}/{handle} and collapse whitespace per line."""
+    """Safely substitute {hook}/{setup}/{credit}/{platform}/{handle} and collapse whitespace per line."""
     rendered = (
         str(text or "")
         .replace("{hook}", hook)
+        .replace("{setup}", setup)
         .replace("{credit}", credit)
         .replace("{platform}", platform)
         .replace("{handle}", handle)
@@ -398,6 +402,7 @@ def format_post_copy(
     extra_lines: list[str] | tuple[str, ...] = (),
     max_hashtags: int = 4,
     handle: str = "",
+    story_setup: str = "",
 ) -> str:
     """Format hook + optional description/extra lines + streamer/music credits + hashtags block."""
     clean_hook = (hook or "Watch till the end").strip()
@@ -420,6 +425,7 @@ def format_post_copy(
     plat = detect_credit_platform(credit_platform)
     plat_label = _CREDIT_PLATFORM_LABELS.get(plat, "")
     clean_handle = " ".join(str(handle or "").split())
+    clean_setup = " ".join(str(story_setup or "").split())
 
     lines = [clean_hook]
     rendered_desc = _render_post_template(
@@ -428,6 +434,7 @@ def format_post_copy(
         credit=clean_credit,
         platform=plat_label,
         handle=clean_handle,
+        setup=clean_setup,
     )
     if rendered_desc:
         lines.append(rendered_desc)
@@ -440,6 +447,7 @@ def format_post_copy(
             credit=clean_credit,
             platform=plat_label,
             handle=clean_handle,
+            setup=clean_setup,
         )
         if rendered_extra:
             lines.append(rendered_extra)
@@ -468,6 +476,7 @@ def write_post_copy(
     extra_lines: list[str] | tuple[str, ...] = (),
     max_hashtags: int = 4,
     handle: str = "",
+    story_setup: str = "",
 ) -> tuple[Path, str]:
     """Write ready-to-paste post copy text file and return (path, text)."""
     post_path.parent.mkdir(parents=True, exist_ok=True)
@@ -481,6 +490,7 @@ def write_post_copy(
         extra_lines=extra_lines,
         max_hashtags=max_hashtags,
         handle=handle,
+        story_setup=story_setup,
     )
     post_path.write_text(text, encoding="utf-8")
     return post_path, text
@@ -496,6 +506,8 @@ def build_publish_kit(
     extra_lines: list[str] | tuple[str, ...] = (),
     max_hashtags: int = 4,
     handle: str = "",
+    story_setup: str = "",
+    censor_config: CensorConfig | None = None,
 ) -> dict[str, Any]:
     """Generate cover image, post copy text, CMX 3600 EDL timeline, FCPXML 1.10, and ZIP publish kit."""
     raw_mp4 = clip_entry.get("clip") or clip_entry.get("mp4")
@@ -530,7 +542,8 @@ def build_publish_kit(
         eff_extra_lines = extra_lines
     eff_credit_text = str(credit_text or clip_entry.get("credit_text") or "").strip()
     eff_credit_platform = str(credit_platform or clip_entry.get("credit_platform") or "").strip()
-    if not eff_credit_text or not eff_credit_platform:
+    eff_story_setup = str(story_setup or clip_entry.get("story_setup") or "").strip()
+    if not eff_credit_text or not eff_credit_platform or not eff_story_setup:
         meta_cand: Path | None = None
         meta_raw_early = clip_entry.get("meta")
         if meta_raw_early and Path(str(meta_raw_early)).is_file():
@@ -547,11 +560,28 @@ def build_publish_kit(
                         eff_credit_text = str(meta_data.get("credit_text") or "").strip()
                     if not eff_credit_platform:
                         eff_credit_platform = str(meta_data.get("credit_platform") or "").strip()
+                    if not eff_story_setup:
+                        eff_story_setup = str(meta_data.get("story_setup") or "").strip()
             except (OSError, json.JSONDecodeError, ValueError):
                 pass
+
+    hook_text = str(clip_entry.get("hook") or "")
+    clip_title = hook_text or mp4_path.stem
+    if (
+        censor_config is not None
+        and bool(getattr(censor_config, "enabled", False))
+        and bool(getattr(censor_config, "mask_text", True))
+    ):
+        extra_w = getattr(censor_config, "extra_words", ()) or ()
+        allow_w = getattr(censor_config, "allowlist", ()) or ()
+        hook_text = censor_text(hook_text, extra_words=extra_w, allowlist=allow_w)
+        clip_title = censor_text(clip_title, extra_words=extra_w, allowlist=allow_w)
+        if eff_story_setup:
+            eff_story_setup = censor_text(eff_story_setup, extra_words=extra_w, allowlist=allow_w)
+
     post_path, post_text = write_post_copy(
         Path(f"{stem_base}.post.txt"),
-        hook=str(clip_entry.get("hook") or ""),
+        hook=hook_text,
         hashtags=eff_hashtags,
         music_credit=clip_entry.get("music_credit"),
         credit_text=eff_credit_text,
@@ -560,6 +590,7 @@ def build_publish_kit(
         extra_lines=eff_extra_lines,
         max_hashtags=max_hashtags,
         handle=handle,
+        story_setup=eff_story_setup,
     )
 
     start_sec = float(clip_entry.get("start") or 0.0)
@@ -573,8 +604,6 @@ def build_publish_kit(
     eff_channels = int(probed["channels"]) if (probed is not None and eff_has_audio) else None
     eff_sample_rate = int(probed["sample_rate"]) if (probed is not None and eff_has_audio) else None
 
-    hook_text = str(clip_entry.get("hook") or "")
-    clip_title = hook_text or mp4_path.stem
     edl_path = write_cmx3600_edl(
         Path(f"{stem_base}.edl"),
         title=clip_title,

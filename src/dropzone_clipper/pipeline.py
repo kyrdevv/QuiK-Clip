@@ -19,6 +19,14 @@ from typing import Any
 from urllib.parse import urlparse
 
 from . import reframe as _reframe
+from . import signals as _signals
+from .campaigns import (
+    CampaignProfile,
+    campaign_to_overrides,
+    enforce_strict_duration,
+    load_campaign,
+)
+from .censor import censor_text, censor_words, contains_profanity
 from .clip_polish import (
     plan_speech_keep_segments,
     proofread_low_confidence_words,
@@ -27,7 +35,8 @@ from .clip_polish import (
     write_srt_captions,
 )
 from .config import Config, apply_overrides, resolve_bg_music_config
-from .hw import probe_hardware_summary
+from .hw import probe_hardware_summary, resolve_whisper_device
+from .llm_hooks import generate_hook_and_story_setup, resolve_llm_config
 from .paths import (
     get_cache_root,
     get_install_mode,
@@ -54,7 +63,9 @@ from .render import (
     write_clip_metadata,
 )
 from .selector import (
+    _compute_score_breakdown,
     apply_virality_highlights,
+    compute_dialogue_quality,
     derive_hook_text,
     llm_configured,
     rank_and_highlight_candidates,
@@ -62,6 +73,7 @@ from .selector import (
     select_chat_spike_windows,
     select_heatmap_peak_windows,
     select_highlights_with_llm,
+    tighten_clip_window_post_asr,
 )
 from .signals import (
     VideoMeta,
@@ -99,6 +111,146 @@ def log_err(msg: str) -> None:
 
 def is_url(source: str) -> bool:
     return "://" in source
+
+
+def apply_campaign_to_config(
+    cfg: Config,
+    campaign: str | None,
+    *,
+    overrides: dict[str, Any] | None = None,
+    allow_file_path: bool = True,
+) -> tuple[Config, CampaignProfile | None]:
+    """Apply optional campaign profile and overrides with strict precedence: cfg < campaign < overrides."""
+    clean_camp = str(campaign or "").strip()
+    profile: CampaignProfile | None = None
+    eff_cfg = cfg
+    if clean_camp:
+        profile = load_campaign(
+            clean_camp,
+            root_dir=cfg.root_dir,
+            allow_file_path=allow_file_path,
+        )
+        camp_ov = campaign_to_overrides(profile)
+        if camp_ov:
+            eff_cfg = apply_overrides(eff_cfg, camp_ov)
+    if overrides:
+        eff_cfg = apply_overrides(eff_cfg, overrides)
+    return eff_cfg, profile
+
+
+def _filter_strict_candidates(candidates: list[Any], detection: Any) -> list[Any]:
+    """Filter out candidate windows violating [min_duration_sec, max_duration_sec] when strict_duration=True."""
+    if not getattr(detection, "strict_duration", False):
+        return candidates
+    min_d = float(getattr(detection, "min_duration_sec", 18.0))
+    max_d = float(getattr(detection, "max_duration_sec", 55.0))
+    kept: list[Any] = []
+    for cand in candidates:
+        try:
+            enforce_strict_duration(
+                float(cand.start),
+                float(cand.end),
+                min_duration_sec=min_d,
+                max_duration_sec=max_d,
+                strict=True,
+            )
+            kept.append(cand)
+        except ValueError as exc:
+            log_err(f"[info] skipping candidate [{cand.start:.2f}s..{cand.end:.2f}s]: {exc}")
+    return kept
+
+
+def _resolve_render_watermark(config: Config) -> Any:
+    """Resolve relative render.watermark.path against config.root_dir (CWD fallback only if missing under root_dir)."""
+    wm = config.render.watermark
+    raw_path = str(getattr(wm, "path", "") or "").strip()
+    if not raw_path:
+        return wm
+    wm_p = Path(raw_path).expanduser()
+    if wm_p.is_absolute():
+        return replace(wm, path=str(wm_p)) if raw_path.startswith("~") else wm
+    root_resolved = config.resolve_path(wm_p)
+    if root_resolved.is_file():
+        return replace(wm, path=str(root_resolved))
+    if wm_p.is_file():
+        return replace(wm, path=str(wm_p.resolve()))
+    return replace(wm, path=str(root_resolved))
+
+
+def _maybe_generate_llm_hook_and_setup(
+    *,
+    explicit_hook: str,
+    words: list[WordTiming],
+    clip_start: float,
+    clip_end: float,
+    peak: float | None,
+    audio_bins: list[dict[str, float]] | None,
+    cfg: Config,
+    chat_messages: Sequence[Any] | None = None,
+    abs_start: float | None = None,
+    abs_end: float | None = None,
+    fallback_hook: str = "",
+) -> tuple[str, str, float | None]:
+    """Generate curiosity-gap hook & story setup via LLM when no explicit hook is provided and LLM is active."""
+    clean_explicit = str(explicit_hook or "").strip()
+    if clean_explicit:
+        return clean_explicit, "", None
+
+    clean_fallback = str(fallback_hook or "").strip()
+    llm_client_cfg = resolve_llm_config(cfg.llm)
+    if llm_client_cfg is None:
+        return clean_fallback, "", None
+
+    reject_prof = bool(cfg.censor.enabled and cfg.censor.reject_profane_hooks)
+    if clean_fallback and not (
+        reject_prof
+        and contains_profanity(
+            clean_fallback,
+            extra_words=cfg.censor.extra_words,
+            allowlist=cfg.censor.allowlist,
+        )
+    ):
+        eff_fallback_hook = clean_fallback
+    else:
+        eff_fallback_hook = derive_hook_text(
+            words,
+            clip_start,
+            clip_end,
+            peak=peak,
+            audio_bins=audio_bins,
+            detection=cfg.detection,
+            use_llm=False,
+            reject_profanity=reject_prof,
+            extra_profanity=cfg.censor.extra_words,
+            profanity_allowlist=cfg.censor.allowlist,
+        )
+    peak_rel = (
+        round(float(peak) - float(clip_start), 3)
+        if peak is not None and float(clip_start) <= float(peak) <= float(clip_end)
+        else None
+    )
+    res = generate_hook_and_story_setup(
+        words,
+        clip_start,
+        clip_end,
+        eff_fallback_hook,
+        chat_messages=chat_messages,
+        abs_start=abs_start,
+        abs_end=abs_end,
+        peak_rel=peak_rel,
+        max_chars=cfg.detection.hook_max_chars,
+        min_duration_sec=cfg.detection.min_duration_sec,
+        llm_config=llm_client_cfg,
+    )
+    resolved_hook = res.hook
+    if reject_prof and resolved_hook and contains_profanity(
+        resolved_hook,
+        extra_words=cfg.censor.extra_words,
+        allowlist=cfg.censor.allowlist,
+    ):
+        resolved_hook = eff_fallback_hook
+    trim_sec = res.setup_trim_sec if cfg.llm.trim_setup else None
+    return resolved_hook, res.story_setup, trim_sec
 
 
 def _resolve_streamer_credit(
@@ -182,6 +334,43 @@ def _should_use_heatmap_fast_path(meta_info: dict[str, Any]) -> bool:
         return False
     has_live_chat = bool(meta_info.get("has_live_chat", False))
     return (dur > 7200.0) or (not has_live_chat)
+
+
+_LONG_TWITCH_CHAT_FAST_PATH_SEC = 1800.0
+
+
+def _resolve_stage1_probe_model(cfg: Config) -> str:
+    """Resolve Stage 1 fast-path ASR probe model ('auto' -> full model on CUDA, 'base' on CPU)."""
+    target_model = str(cfg.asr.model or "large-v3-turbo").strip() or "large-v3-turbo"
+    raw_probe = str(getattr(cfg.asr, "probe_model", "auto") or "auto").strip()
+    low_probe = raw_probe.lower()
+    if low_probe in ("", "none", "same"):
+        return target_model
+    if low_probe != "auto":
+        return raw_probe
+
+    eff_resolver = getattr(_signals, "resolve_effective_whisper_device", None)
+    if callable(eff_resolver):
+        try:
+            resolved = eff_resolver(cfg.asr.device, cfg.asr.compute_type)
+        except TypeError:
+            resolved = eff_resolver()
+    else:
+        resolved = resolve_whisper_device(cfg.asr.device, cfg.asr.compute_type)
+
+    if isinstance(resolved, (tuple, list)) and resolved:
+        eff_device = str(resolved[0]).strip().lower()
+    elif isinstance(resolved, str):
+        eff_device = resolved.strip().lower()
+    else:
+        eff_device = "cpu"
+
+    if eff_device == "cuda" or eff_device.startswith("cuda:"):
+        return target_model
+    low_target = target_model.lower()
+    if "tiny" in low_target or "base" in low_target:
+        return target_model
+    return "base"
 
 
 def _safe_stem(raw: str, fallback: str = "vod") -> str:
@@ -553,9 +742,22 @@ def _resolve_twitch_vod_chat(
             return explicit, None
         return None, f"chat_only chat file not found or empty: {explicit}"
 
-    chat_out = wdir / "ingest" / f"twitch_{tw_vod_id}.chat.json"
+    ingest_dir = wdir / "ingest"
+    chat_out = ingest_dir / f"twitch_{tw_vod_id}.chat.json"
     if not fresh and chat_out.is_file() and chat_out.stat().st_size > 0:
         return chat_out, None
+    if not fresh and ingest_dir.is_dir():
+        cached_files = [
+            p for p in ingest_dir.glob("*.chat.json") if p.is_file() and p.stat().st_size > 0
+        ]
+        exact_v_tag = f"[v{tw_vod_id}].chat.json"
+        for candidates in (
+            [p for p in cached_files if p.name.endswith(exact_v_tag)],
+            [p for p in cached_files if tw_vod_id in p.name],
+        ):
+            if candidates:
+                candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+                return candidates[0], None
 
     if not find_twitch_downloader_cli():
         return (
@@ -587,22 +789,42 @@ def detect_highlights(
     trim_idle: bool = False,
     require_absolute_local: bool = False,
     fresh: bool = False,
+    campaign: str = "",
+    campaign_profile: CampaignProfile | None = None,
+    allow_campaign_file_path: bool = True,
 ) -> dict[str, Any]:
     """Analyze VOD/video signals and return ranked highlight candidates without rendering."""
     ok, err = validate_source(source, require_absolute_local=require_absolute_local)
     if not ok:
         return {"error": err}
 
-    wdir = (work_dir or config.resolve_path(config.paths.work_dir)).resolve()
+    try:
+        if campaign_profile is not None:
+            cfg = config
+        else:
+            cfg, _camp = apply_campaign_to_config(
+                config,
+                campaign,
+                allow_file_path=allow_campaign_file_path,
+            )
+    except Exception as exc:  # noqa: BLE001
+        return {"error": str(exc)}
+
+    wdir = (work_dir or cfg.resolve_path(cfg.paths.work_dir)).resolve()
     wdir.mkdir(parents=True, exist_ok=True)
-    eff_max_clips = max(0, int(max_clips)) if max_clips is not None else max(0, int(config.detection.max_clips))
-    eff_chat_bin = config.detection.chat_bin_sec if chat_bin is None else chat_bin
-    eff_pre_roll = config.detection.chat_pre_roll_sec if pre_roll is None else pre_roll
-    eff_asr = config.asr if whisper_model is None else replace(config.asr, model=whisper_model)
+    eff_max_clips = max(0, int(max_clips)) if max_clips is not None else max(0, int(cfg.detection.max_clips))
+    eff_chat_bin = cfg.detection.chat_bin_sec if chat_bin is None else chat_bin
+    eff_pre_roll = cfg.detection.chat_pre_roll_sec if pre_roll is None else pre_roll
+    eff_asr = cfg.asr if whisper_model is None else replace(cfg.asr, model=whisper_model)
     target_len = clip_len if clip_len is not None else min(
-        config.detection.max_duration_sec,
-        max(config.detection.min_duration_sec, config.detection.clip_len_sec),
+        cfg.detection.max_duration_sec,
+        max(cfg.detection.min_duration_sec, cfg.detection.clip_len_sec),
     )
+    if cfg.detection.strict_duration:
+        target_len = min(
+            cfg.detection.max_duration_sec,
+            max(cfg.detection.min_duration_sec, float(target_len)),
+        )
 
     temp_files: list[Path | None] = []
     try:
@@ -617,7 +839,7 @@ def detect_highlights(
         twitch_chat_fast_path = False
 
         if url_mode and not chat_only:
-            probe_meta = probe_url_metadata(source, lag_shift_sec=config.detection.heatmap_lag_shift_sec)
+            probe_meta = probe_url_metadata(source, lag_shift_sec=cfg.detection.heatmap_lag_shift_sec)
             if _should_use_heatmap_fast_path(probe_meta):
                 fast_dur = float(probe_meta["duration"])
                 log_err(
@@ -629,17 +851,18 @@ def detect_highlights(
                     duration=fast_dur,
                     top_k=eff_max_clips,
                     clip_len=target_len,
-                    min_gap_sec=config.detection.min_gap_sec,
-                    min_virality_score=config.detection.min_virality_score,
+                    min_gap_sec=cfg.detection.min_gap_sec,
+                    min_virality_score=cfg.detection.min_virality_score,
                 )
-                ranked_cands = _serialize_candidates(candidates, config.detection.highlight_top_k)
+                candidates = _filter_strict_candidates(candidates, cfg.detection)
+                ranked_cands = _serialize_candidates(candidates, cfg.detection.highlight_top_k)
                 return {
                     "ok": True,
                     "source": source,
                     "duration": fast_dur,
                     "is_url": True,
                     "unlimited": eff_max_clips <= 0,
-                    "highlight_top_k": config.detection.highlight_top_k,
+                    "highlight_top_k": cfg.detection.highlight_top_k,
                     "candidates": ranked_cands,
                     "highlighted_clips": [c for c in ranked_cands if c.get("highlighted")],
                 }
@@ -650,7 +873,7 @@ def detect_highlights(
             if chat_err is not None or resolved_chat is None:
                 return {"error": chat_err or "chat_only requires a Twitch chat JSON file"}
             twitch_chat_fast_path = True
-            tw_probe = probe_url_metadata(source, lag_shift_sec=config.detection.heatmap_lag_shift_sec)
+            tw_probe = probe_url_metadata(source, lag_shift_sec=cfg.detection.heatmap_lag_shift_sec)
             meta_probe = VideoMeta(width=0, height=0, fps=0.0, duration=float(tw_probe.get("duration") or 0.0))
         if url_mode and not twitch_chat_fast_path:
             ingested = ingest_audio_and_chat(source, wdir / "ingest")
@@ -684,7 +907,7 @@ def detect_highlights(
         heatmap = (
             []
             if trim_idle or info_json is None
-            else load_yt_heatmap(Path(info_json), lag_shift_sec=config.detection.heatmap_lag_shift_sec)
+            else load_yt_heatmap(Path(info_json), lag_shift_sec=cfg.detection.heatmap_lag_shift_sec)
         )
         chat_messages: list[dict[str, Any]] | None = None
         chat_bins: list[dict[str, float]] = []
@@ -720,14 +943,14 @@ def detect_highlights(
                 pre_roll=eff_pre_roll,
                 top_k=eff_max_clips,
                 bin_sec=eff_chat_bin,
-                min_gap_sec=config.detection.min_gap_sec,
-                min_virality_score=config.detection.min_virality_score,
+                min_gap_sec=cfg.detection.min_gap_sec,
+                min_virality_score=cfg.detection.min_virality_score,
                 audio_bins=audio_bins or None,
                 words=words or None,
                 scenes=scenes or None,
-                min_duration_sec=config.detection.min_duration_sec,
-                max_duration_sec=config.detection.max_duration_sec,
-                snap_to_sentence=config.detection.snap_to_sentence,
+                min_duration_sec=cfg.detection.min_duration_sec,
+                max_duration_sec=cfg.detection.max_duration_sec,
+                snap_to_sentence=cfg.detection.snap_to_sentence,
             )
         else:
             eff_info_json = Path(info_json) if info_json is not None and Path(info_json).exists() else None
@@ -737,7 +960,7 @@ def detect_highlights(
                 whisper_model=eff_asr.model,
                 no_asr=no_asr,
                 asr_config=eff_asr,
-                detection_config=config.detection,
+                detection_config=cfg.detection,
                 extra_hotwords=eff_asr.hotwords,
                 ocr_vocab=eff_asr.ocr_vocab,
                 info_json=eff_info_json,
@@ -753,24 +976,25 @@ def detect_highlights(
                 chat_bin_sec=eff_chat_bin,
                 clip_len=target_len,
                 top_k=eff_max_clips,
-                detection=config.detection,
+                detection=cfg.detection,
             )
 
-        ranked_cands = _serialize_candidates(candidates, config.detection.highlight_top_k)
+        candidates = _filter_strict_candidates(candidates, cfg.detection)
+        ranked_cands = _serialize_candidates(candidates, cfg.detection.highlight_top_k)
         return {
             "ok": True,
             "source": source,
             "duration": meta.duration,
             "is_url": url_mode,
             "unlimited": eff_max_clips <= 0,
-            "highlight_top_k": config.detection.highlight_top_k,
+            "highlight_top_k": cfg.detection.highlight_top_k,
             "candidates": ranked_cands,
             "highlighted_clips": [c for c in ranked_cands if c.get("highlighted")],
         }
     except Exception as exc:  # noqa: BLE001
         return {"error": str(exc)}
     finally:
-        if config.queue.cleanup_temp:
+        if cfg.queue.cleanup_temp:
             _cleanup_paths(temp_files)
 
 
@@ -880,7 +1104,7 @@ def _render_one_clip(
     on_process_start: Callable[[subprocess.Popen[str]], None] | None = None,
     on_process_end: Callable[[subprocess.Popen[str]], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
-    score_breakdown: dict[str, float] | None = None,
+    score_breakdown: dict[str, Any] | None = None,
     virality: float | None = None,
     virality_rank: int | None = None,
     highlighted: bool = False,
@@ -889,6 +1113,11 @@ def _render_one_clip(
     yolo_lock: threading.Lock | None = None,
     credit_text: str = "",
     credit_platform: str = "",
+    on_render_start: Callable[[], None] | None = None,
+    story_setup: str = "",
+    campaign: str = "",
+    meta_start: float | None = None,
+    meta_end: float | None = None,
 ) -> dict[str, Any]:
     meta = probe_video(video_path)
     dur = max(0.5, round(clip_end - clip_start, 3))
@@ -901,6 +1130,7 @@ def _render_one_clip(
     m_path = model_path or config.resolve_model(config.reframe.det_model)
     del seg_model_path, yolo_seg
 
+    reject_prof = bool(config.censor.enabled and config.censor.reject_profane_hooks)
     clip_hook = hook or derive_hook_text(
         clip_words,
         clip_start,
@@ -908,7 +1138,25 @@ def _render_one_clip(
         peak=peak,
         audio_bins=audio_bins,
         detection=config.detection,
+        use_llm=bool(config.llm.enabled),
+        reject_profanity=reject_prof,
+        extra_profanity=config.censor.extra_words,
+        profanity_allowlist=config.censor.allowlist,
     )
+    clip_story_setup = str(story_setup or "").strip()
+    if config.censor.enabled and config.censor.mask_text:
+        clip_hook = censor_text(
+            clip_hook,
+            extra_words=config.censor.extra_words,
+            allowlist=config.censor.allowlist,
+        )
+        if clip_story_setup:
+            clip_story_setup = censor_text(
+                clip_story_setup,
+                extra_words=config.censor.extra_words,
+                allowlist=config.censor.allowlist,
+            )
+    clean_campaign = str(campaign or "").strip()
     temp_paths: list[Path | None] = []
     ass_path: Path | None = None
     srt_path: Path | None = None
@@ -926,26 +1174,32 @@ def _render_one_clip(
             )
             kept_dur = sum(max(0.0, e - s) for s, e in keep_segs)
             if keep_segs and (len(keep_segs) > 1 or (dur - kept_dur) >= 0.3):
-                orig_dur = dur
-                trimmed_path = work_dir / f"{out_mp4.stem}.trimmed.mp4"
-                temp_paths.append(trimmed_path)
-                trimmed_path, new_dur = trim_source_segment(
-                    video_path,
-                    clip_start,
-                    keep_segs,
-                    trimmed_path,
-                    fps=fps,
-                )
-                clip_words = remap_words_for_keep_segments(clip_words, clip_start, keep_segs)
-                if clip_scenes:
-                    clip_scenes = _remap_timestamps_for_keep_segments(clip_scenes, clip_start, keep_segs)
-                if audio_bins:
-                    audio_bins = _remap_audio_bins_for_keep_segments(audio_bins, clip_start, keep_segs)
-                video_path = trimmed_path
-                clip_start = 0.0
-                clip_end = max(0.5, float(new_dur))
-                dur = clip_end
-                silence_trimmed_sec = round(orig_dur - new_dur, 3)
+                if config.detection.strict_duration and kept_dur < config.detection.min_duration_sec:
+                    log_err(
+                        f"[info] {out_mp4.stem}: skipping trim_silence ({kept_dur:.2f}s < strict min "
+                        f"{config.detection.min_duration_sec:.2f}s)"
+                    )
+                else:
+                    orig_dur = dur
+                    trimmed_path = work_dir / f"{out_mp4.stem}.trimmed.mp4"
+                    temp_paths.append(trimmed_path)
+                    trimmed_path, new_dur = trim_source_segment(
+                        video_path,
+                        clip_start,
+                        keep_segs,
+                        trimmed_path,
+                        fps=fps,
+                    )
+                    clip_words = remap_words_for_keep_segments(clip_words, clip_start, keep_segs)
+                    if clip_scenes:
+                        clip_scenes = _remap_timestamps_for_keep_segments(clip_scenes, clip_start, keep_segs)
+                    if audio_bins:
+                        audio_bins = _remap_audio_bins_for_keep_segments(audio_bins, clip_start, keep_segs)
+                    video_path = trimmed_path
+                    clip_start = 0.0
+                    clip_end = max(0.5, float(new_dur))
+                    dur = clip_end
+                    silence_trimmed_sec = round(orig_dur - new_dur, 3)
 
         overlay_webm: Path | None = None
         if eff_overlay == "hyperframes":
@@ -1142,6 +1396,27 @@ def _render_one_clip(
                 hotwords=config.asr.hotwords,
             )
 
+        censor_spans: list[tuple[float, float]] = []
+        censor_info: dict[str, Any] | None = None
+        if config.censor.enabled:
+            censored_words, censor_spans = censor_words(
+                clip_words,
+                clip_start,
+                clip_end,
+                pad_sec=config.censor.pad_sec,
+                extra_words=config.censor.extra_words,
+                allowlist=config.censor.allowlist,
+            )
+            if config.censor.mask_text:
+                clip_words = censored_words
+            censor_info = {
+                "enabled": True,
+                "mask_text": bool(config.censor.mask_text),
+                "audio_mode": config.censor.audio_mode,
+                "spans": [[round(s, 3), round(e, 3)] for s, e in censor_spans],
+                "masked_count": len(censor_spans),
+            }
+
         ass_hook = "" if overlay_webm is not None else clip_hook
         eff_credit_text = str(credit_text or "").strip()
         eff_credit_platform = str(credit_platform or "").strip()
@@ -1207,6 +1482,8 @@ def _render_one_clip(
                 "sfx_hook_time": (0.08 if clip_hook.strip() else None),
                 "sfx_impact_times": impact_times,
             }
+        if on_render_start is not None:
+            on_render_start()
         render_clip_nvenc(
             video_path=video_path,
             start=clip_start,
@@ -1226,6 +1503,10 @@ def _render_one_clip(
             on_process_start=on_process_start,
             on_process_end=on_process_end,
             cancel_check=cancel_check,
+            censor_spans=censor_spans,
+            censor_audio_mode=(config.censor.audio_mode if config.censor.enabled else "none"),
+            censor_bleep_hz=config.censor.bleep_hz,
+            watermark=_resolve_render_watermark(config),
             **dynamic_kwargs,
             **sfx_kwargs,
         )
@@ -1238,10 +1519,12 @@ def _render_one_clip(
                 max_words=config.captions.max_words,
                 max_gap_sec=config.captions.max_gap_sec,
             )
+        eff_meta_start = float(meta_start) if meta_start is not None else clip_start
+        eff_meta_end = float(meta_end) if meta_end is not None else clip_end
         meta_path = write_clip_metadata(
             output_path=out_mp4,
-            start=clip_start,
-            end=clip_end,
+            start=eff_meta_start,
+            end=eff_meta_end,
             score=score,
             hook=clip_hook,
             hashtags=list(config.render.default_hashtags),
@@ -1249,6 +1532,9 @@ def _render_one_clip(
             music_credit=music_credit,
             credit_text=eff_credit_text,
             credit_platform=eff_credit_platform,
+            story_setup=clip_story_setup,
+            campaign=clean_campaign,
+            censor_info=censor_info,
         )
         eff_virality: float | None = (
             round(float(virality), 1)
@@ -1321,6 +1607,12 @@ def _render_one_clip(
             result_item["credit_text"] = eff_credit_text
         if eff_credit_platform:
             result_item["credit_platform"] = eff_credit_platform
+        if clip_story_setup:
+            result_item["story_setup"] = clip_story_setup
+        if clean_campaign:
+            result_item["campaign"] = clean_campaign
+        if censor_info is not None:
+            result_item["censor"] = censor_info
         if export_kits:
             kit = build_publish_kit(
                 result_item,
@@ -1331,7 +1623,9 @@ def _render_one_clip(
                 description=config.render.post_description,
                 extra_lines=config.render.post_extra_lines,
                 max_hashtags=config.render.max_hashtags,
-                handle=config.reframe.handle,
+                handle=eff_handle,
+                story_setup=clip_story_setup,
+                censor_config=config.censor,
             )
             result_item.update(kit)
 
@@ -1356,13 +1650,16 @@ def render_segment(
     require_absolute_local: bool = False,
     overrides: dict[str, Any] | None = None,
     no_asr: bool = False,
-    export_kits: bool = False,
+    export_kits: bool | None = None,
     logo_box: str | tuple[int, int, int, int] | None = None,
     layout_cuts: str | None = None,
     cam_box: str | tuple[int, int, int, int] | None = None,
     credit_text: str | None = None,
     credit_platform: str | None = None,
     no_credit: bool = False,
+    campaign: str = "",
+    campaign_profile: CampaignProfile | None = None,
+    allow_campaign_file_path: bool = True,
 ) -> dict[str, Any]:
     """Render a single [start, end] segment from a local video or URL."""
     ok, err = validate_source(source, require_absolute_local=require_absolute_local)
@@ -1378,7 +1675,33 @@ def render_segment(
     if logo_err is not None:
         return {"error": logo_err}
 
-    cfg = apply_overrides(config, overrides)
+    try:
+        if campaign_profile is not None:
+            camp_profile: CampaignProfile | None = campaign_profile
+            cfg = apply_overrides(config, overrides)
+        else:
+            cfg, camp_profile = apply_campaign_to_config(
+                config,
+                campaign,
+                overrides=overrides,
+                allow_file_path=allow_campaign_file_path,
+            )
+        start, end = enforce_strict_duration(
+            start,
+            end,
+            min_duration_sec=cfg.detection.min_duration_sec,
+            max_duration_sec=cfg.detection.max_duration_sec,
+            strict=cfg.detection.strict_duration,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {"error": str(exc)}
+
+    eff_export_kits = (
+        bool(camp_profile is not None and camp_profile.export_kits is True)
+        if export_kits is None
+        else bool(export_kits)
+    )
+    campaign_name = camp_profile.name if camp_profile is not None else ""
     wdir = (work_dir or cfg.resolve_path(cfg.paths.work_dir)).resolve()
     odir = (output_dir or cfg.resolve_path(cfg.paths.output_dir)).resolve()
     wdir.mkdir(parents=True, exist_ok=True)
@@ -1475,6 +1798,63 @@ def render_segment(
                 for w in raw_words
             ]
 
+        seg_chat_messages: list[dict[str, Any]] | None = None
+        if (
+            not (hook and hook.strip())
+            and seg_chat_path is not None
+            and seg_chat_path.is_file()
+            and resolve_llm_config(cfg.llm) is not None
+        ):
+            try:
+                seg_chat_messages = load_chat_messages(seg_chat_path)
+            except Exception:  # noqa: BLE001
+                seg_chat_messages = None
+
+        seg_hook, seg_story_setup, seg_trim_sec = _maybe_generate_llm_hook_and_setup(
+            explicit_hook=hook,
+            words=seg_words,
+            clip_start=rel_start,
+            clip_end=rel_end,
+            peak=None,
+            audio_bins=seg_audio_bins,
+            cfg=cfg,
+            chat_messages=seg_chat_messages,
+            abs_start=start,
+            abs_end=end,
+        )
+        eff_start = start
+        if seg_trim_sec is not None and seg_trim_sec > 0.0:
+            rem_dur = rel_end - (rel_start + seg_trim_sec)
+            if (not cfg.detection.strict_duration and rem_dur >= 0.5) or (
+                cfg.detection.strict_duration and rem_dur >= cfg.detection.min_duration_sec
+            ):
+                rel_start = round(rel_start + seg_trim_sec, 3)
+                eff_start = round(start + seg_trim_sec, 3)
+
+        seg_use_bg = cfg.bg_music.enabled if bg_music is None else bool(bg_music)
+        if seg_use_bg:
+            _seg_bg = resolve_bg_music_config(cfg.bg_music)
+            _seg_bg_dir = cfg.resolve_path(_seg_bg.track_dir)
+            _seg_bg_mood = (
+                _seg_bg.presets[_seg_bg.preset].mood_dir
+                if _seg_bg.preset in _seg_bg.presets
+                else _seg_bg.preset
+            )
+            if (
+                select_bg_music_track(
+                    _seg_bg_dir,
+                    selection=_seg_bg.selection,
+                    preset=_seg_bg_mood,
+                    track=_seg_bg.track,
+                    round_robin_idx=0,
+                )
+                is None
+            ):
+                log_err(
+                    f"[info] bg_music enabled but no tracks found in {_seg_bg_dir} "
+                    f"(preset={_seg_bg.preset!r}); using ambient_fallback={_seg_bg.ambient_fallback}"
+                )
+
         out_mp4 = odir / f"{video_path.stem}_{int(start)}_{int(end)}s.mp4"
         res = _render_one_clip(
             video_path=video_path,
@@ -1484,18 +1864,22 @@ def render_segment(
             work_dir=wdir,
             config=cfg,
             mode=_normalize_mode(mode),
-            hook=hook,
+            hook=seg_hook,
             bg_music=bg_music,
             cam_box_tuple=cam_box_tuple,
             logo_box_tuple=logo_box_tuple,
             words=seg_words,
             audio_bins=seg_audio_bins,
-            export_kits=export_kits,
+            export_kits=eff_export_kits,
             layout_cuts=layout_cuts,
             credit_text=resolved_credit_text,
             credit_platform=resolved_credit_platform,
+            story_setup=seg_story_setup,
+            campaign=campaign_name,
+            meta_start=eff_start,
+            meta_end=end,
         )
-        res["start"] = start
+        res["start"] = eff_start
         res["end"] = end
         return {"ok": True, **res}
     except Exception as exc:  # noqa: BLE001
@@ -1528,7 +1912,7 @@ def run_pipeline(
     work_dir: Path | None = None,
     output_dir: Path | None = None,
     require_absolute_local: bool = False,
-    export_kits: bool = False,
+    export_kits: bool | None = None,
     fresh: bool = False,
     progress_cb: Callable[[str, float, float | None], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
@@ -1539,11 +1923,21 @@ def run_pipeline(
     credit_text: str | None = None,
     credit_platform: str | None = None,
     no_credit: bool = False,
+    campaign: str = "",
+    campaign_profile: CampaignProfile | None = None,
+    allow_campaign_file_path: bool = True,
 ) -> dict[str, Any]:
     """Run the full highlight detection and vertical clip rendering pipeline."""
+    report_lock = threading.Lock()
+    last_pct = 0.0
+
     def _report(stage: str, pct: float, eta: float | None = None) -> None:
+        nonlocal last_pct
         if progress_cb is not None:
-            progress_cb(stage, pct, eta)
+            with report_lock:
+                eff_pct = max(last_pct, float(pct))
+                last_pct = eff_pct
+                progress_cb(stage, eff_pct, eta)
 
     def _check_cancel() -> None:
         if cancel_check is not None and cancel_check():
@@ -1557,7 +1951,25 @@ def run_pipeline(
     _report("probing", 0.05)
     _check_cancel()
 
-    cfg = config
+    try:
+        if campaign_profile is not None:
+            camp_profile: CampaignProfile | None = campaign_profile
+            cfg = config
+        else:
+            cfg, camp_profile = apply_campaign_to_config(
+                config,
+                campaign,
+                allow_file_path=allow_campaign_file_path,
+            )
+    except Exception as exc:  # noqa: BLE001
+        return {"error": str(exc)}
+
+    eff_export_kits = (
+        bool(camp_profile is not None and camp_profile.export_kits is True)
+        if export_kits is None
+        else bool(export_kits)
+    )
+    campaign_name = camp_profile.name if camp_profile is not None else ""
     if max_clips is not None:
         cfg = apply_overrides(cfg, {"detection": {"max_clips": max(0, int(max_clips))}})
     eff_max_clips = max(0, int(cfg.detection.max_clips))
@@ -1585,11 +1997,18 @@ def run_pipeline(
         cfg.detection.max_duration_sec,
         max(cfg.detection.min_duration_sec, cfg.detection.clip_len_sec),
     )
+    if cfg.detection.strict_duration:
+        target_len = min(
+            cfg.detection.max_duration_sec,
+            max(cfg.detection.min_duration_sec, float(target_len)),
+        )
 
     url_mode = is_url(source)
     section_offset = 0.0
     src_stem = ""
     temp_root_files: list[Path | None] = []
+    probe_temp_refcounts: dict[Path, int] = {}
+    probe_cleanup_lock = threading.Lock()
     yolo_det = None
     yolo_seg = None
 
@@ -1606,6 +2025,8 @@ def run_pipeline(
             if chat_only and extract_twitch_vod_id(source):
                 tw_vod_id = extract_twitch_vod_id(source)
                 assert tw_vod_id is not None
+                _report("ingesting", 0.12)
+                _check_cancel()
                 resolved_chat, chat_err = _resolve_twitch_vod_chat(source, tw_vod_id, wdir, chat_path, fresh=fresh)
                 if chat_err is not None or resolved_chat is None:
                     return {"error": chat_err or "chat_only requires a Twitch chat JSON file"}
@@ -1647,7 +2068,39 @@ def run_pipeline(
                     )
                     temp_root_files.append(info_json)
                     resolved_chat = None
+                elif (
+                    not trim_idle
+                    and extract_twitch_vod_id(source)
+                    and float(probe_meta_info.get("duration") or 0.0) >= _LONG_TWITCH_CHAT_FAST_PATH_SEC
+                ):
+                    tw_vod_id = extract_twitch_vod_id(source)
+                    assert tw_vod_id is not None
+                    _report("ingesting", 0.12)
+                    _check_cancel()
+                    cand_chat, chat_err = _resolve_twitch_vod_chat(source, tw_vod_id, wdir, chat_path, fresh=fresh)
+                    if cand_chat is not None and chat_err is None:
+                        resolved_chat = cand_chat
+                        twitch_chat_fast_path = True
+                        tw_dur = float(probe_meta_info.get("duration") or 0.0)
+                        log_err(
+                            f"[pipeline] long Twitch VOD ({tw_dur / 3600.0:.2f}h) — "
+                            "using zero-download chat-burst fast-path"
+                        )
+                        src_stem = _safe_stem(str(probe_meta_info.get("id") or f"twitch_{tw_vod_id}"))
+                        meta_probe = VideoMeta(
+                            width=0,
+                            height=0,
+                            fps=0.0,
+                            duration=tw_dur,
+                        )
+                    else:
+                        log_err(
+                            f"[warn] long Twitch VOD chat fast-path unavailable ({chat_err or 'no chat'}); "
+                            "falling back to full audio+chat ingest"
+                        )
             if not heatmap_fast_path and not twitch_chat_fast_path:
+                _report("ingesting", 0.12)
+                _check_cancel()
                 ingested = ingest_audio_and_chat(source, wdir / "ingest")
                 analysis_src = Path(ingested["audio_path"])
                 info_json = ingested.get("info_json")
@@ -1658,6 +2111,8 @@ def run_pipeline(
             from . import cmd_ingest
 
             section_offset = _parse_section_start_sec(section)
+            _report("ingesting", 0.12)
+            _check_cancel()
             local_vid = cmd_ingest(source, cfg.resolve_path(cfg.paths.input_dir), section=section)
             analysis_src = local_vid
             info_json = local_vid.with_suffix(".info.json")
@@ -1667,6 +2122,8 @@ def run_pipeline(
         else:
             local_vid = Path(source)
             if trim_idle:
+                _report("ingesting", 0.12)
+                _check_cancel()
                 trimmed = wdir / f"{local_vid.stem}_active.mp4"
                 subprocess.run(
                     [
@@ -1745,6 +2202,13 @@ def run_pipeline(
             if (credit_text or "").strip() and not cfg.captions.credit_enabled:
                 cfg = apply_overrides(cfg, {"captions": {"credit_enabled": True}})
 
+        is_fast_path = bool(heatmap_fast_path or chat_only or twitch_chat_fast_path)
+        pool_k = (
+            min(max(eff_max_clips * 3, eff_max_clips + 4), 20)
+            if (is_fast_path and eff_max_clips > 0)
+            else eff_max_clips
+        )
+
         if heatmap_fast_path:
             _report("selecting", 0.35)
             _check_cancel()
@@ -1753,7 +2217,7 @@ def run_pipeline(
             candidates = select_heatmap_peak_windows(
                 heatmap,
                 duration=fast_dur,
-                top_k=eff_max_clips,
+                top_k=pool_k,
                 clip_len=target_len,
                 min_gap_sec=cfg.detection.min_gap_sec,
                 min_virality_score=cfg.detection.min_virality_score,
@@ -1761,9 +2225,11 @@ def run_pipeline(
             scenes = []
             audio_bins = []
             words = []
-        elif chat_only:
+        elif chat_only or twitch_chat_fast_path:
             if not chat_bins or meta_probe is None:
                 return {"error": "chat_only requires a chat JSON file"}
+            _report("selecting", 0.35)
+            _check_cancel()
             meta = meta_probe
             scenes: list[float] = []
             audio_bins: list[dict[str, float]] = []
@@ -1773,7 +2239,7 @@ def run_pipeline(
                 duration=meta.duration,
                 clip_len=target_len,
                 pre_roll=eff_pre_roll,
-                top_k=eff_max_clips,
+                top_k=pool_k,
                 bin_sec=eff_chat_bin,
                 min_gap_sec=cfg.detection.min_gap_sec,
                 min_virality_score=cfg.detection.min_virality_score,
@@ -1817,21 +2283,472 @@ def run_pipeline(
                 detection=cfg.detection,
             )
 
+        candidates = _filter_strict_candidates(candidates, cfg.detection)
         candidates = rank_and_highlight_candidates(
             candidates,
             highlight_top_k=cfg.detection.highlight_top_k,
         )
 
+        manifest: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
+        errors: list[dict[str, Any]] = []
+        probed_by_idx: dict[int, dict[str, Any]] = {}
+
+        def _release_probe_temps(paths: Sequence[Path | None]) -> None:
+            if not cfg.queue.cleanup_temp:
+                return
+            to_delete: list[Path | None] = []
+            with probe_cleanup_lock:
+                for p in paths:
+                    if p is None:
+                        continue
+                    if p in probe_temp_refcounts:
+                        probe_temp_refcounts[p] -= 1
+                        if probe_temp_refcounts[p] <= 0:
+                            probe_temp_refcounts.pop(p, None)
+                            to_delete.append(p)
+                    else:
+                        to_delete.append(p)
+            _cleanup_paths(to_delete)
+
+        # Stage 1 (Oversample + Probe + Quality Gate + Post-ASR Tightening + Multi-Modal Re-Ranking)
+        if is_fast_path and candidates:
+            probe_cfg_for_model = replace(cfg, asr=eff_asr)
+            probe_target = (
+                max(eff_max_clips * 2, eff_max_clips + 2)
+                if eff_max_clips > 0
+                else len(candidates)
+            )
+            qualified_probes: list[dict[str, Any]] = []
+            strong_qualified_count = 0
+            for probe_idx, cand in enumerate(candidates, start=1):
+                _check_cancel()
+                if eff_max_clips > 0 and strong_qualified_count >= probe_target:
+                    break
+                _report("selecting", round(0.35 + 0.08 * (probe_idx / max(1, len(candidates))), 3))
+                probe_model_name = _resolve_stage1_probe_model(probe_cfg_for_model)
+                probe_asr_cfg = (
+                    eff_asr
+                    if probe_model_name == eff_asr.model
+                    else replace(eff_asr, model=probe_model_name)
+                )
+                seg_dur = round(cand.end - cand.start, 3)
+                seg_file: Path | None = None
+                seg_wav: Path | None = None
+                probed_with_model = eff_asr.model
+                asr_glossary: Sequence[str] | None = None
+                try:
+                    if url_mode:
+                        seg_file = download_video_section(
+                            source,
+                            cand.start,
+                            cand.end,
+                            wdir / "sections",
+                            stem=f"{src_stem}_probe{probe_idx}",
+                        )
+                        render_src = seg_file
+                        orig_r_start = 0.0
+                        orig_r_end = seg_dur
+                        clip_scenes = [
+                            round(s - cand.start, 3)
+                            for s in scenes
+                            if cand.start <= s <= cand.end
+                        ]
+                        clip_peak = (
+                            round(cand.peak - cand.start, 3)
+                            if cand.peak is not None and cand.start <= cand.peak <= cand.end
+                            else None
+                        )
+                    else:
+                        render_src = analysis_src
+                        orig_r_start = cand.start
+                        orig_r_end = cand.end
+                        clip_scenes = scenes
+                        clip_peak = cand.peak
+
+                    clip_audio_bins: list[dict[str, float]] = []
+                    clip_words: list[WordTiming] = []
+                    if render_src is not None and has_audio_stream(render_src) and (
+                        (cfg.asr.enabled and not no_asr) or heatmap_fast_path or twitch_chat_fast_path
+                    ):
+                        seg_wav = wdir / f"{src_stem}_probe{probe_idx}.wav"
+                        subprocess.run(
+                            [
+                                "ffmpeg", "-y", "-ss", f"{orig_r_start:.3f}", "-t", f"{seg_dur:.3f}",
+                                "-i", str(render_src), "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
+                                str(seg_wav),
+                            ],
+                            check=True,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        raw_audio_bins = compute_audio_bins(seg_wav) or []
+                        if orig_r_start > 0.0:
+                            clip_audio_bins = [
+                                {**b, "t": round(float(b["t"]) + orig_r_start, 3)}
+                                for b in raw_audio_bins
+                                if isinstance(b, dict) and "t" in b
+                            ]
+                        else:
+                            clip_audio_bins = list(raw_audio_bins)
+                        if cfg.asr.enabled and not no_asr:
+                            glossary = harvest_asr_glossary(
+                                render_src,
+                                info_json=eff_info_json,
+                                chat_messages=chat_messages,
+                                extra_hotwords=eff_asr.hotwords,
+                                ocr_vocab=eff_asr.ocr_vocab,
+                                start=orig_r_start,
+                                duration=seg_dur,
+                            )
+                            asr_glossary = glossary
+                            probed_with_model = probe_model_name
+                            raw_seg_words = transcribe_audio(
+                                seg_wav,
+                                asr_config=probe_asr_cfg,
+                                hotwords=glossary,
+                            )
+                            clip_words = [
+                                WordTiming(
+                                    start=round(w.start + orig_r_start, 3),
+                                    end=round(w.end + orig_r_start, 3),
+                                    word=w.word,
+                                    prob=w.prob,
+                                )
+                                for w in raw_seg_words
+                            ]
+
+                    # DMCA-muted / silent / low-speech gate (only when clip_audio_bins is non-empty)
+                    reject_reason: str | None = None
+                    max_db_val: float | None = None
+                    if clip_audio_bins:
+                        db_vals = [float(b.get("db", -60.0)) for b in clip_audio_bins]
+                        max_db_val = max(db_vals)
+                        active_ratio = sum(1 for d in db_vals if d > -45.0) / float(len(db_vals))
+                        mean_voice = sum(float(b.get("voice_ratio", 0.0)) for b in clip_audio_bins) / float(len(clip_audio_bins))
+                        if max_db_val <= -52.0 or active_ratio < 0.15:
+                            reject_reason = "dmca_muted_or_silent"
+                        elif (cfg.asr.enabled and not no_asr) and len(clip_words) < 6 and mean_voice < 0.08:
+                            reject_reason = "low_speech_dead_air"
+
+                    if reject_reason is not None:
+                        skipped.append({
+                            "start": cand.start,
+                            "end": cand.end,
+                            "reason": reject_reason,
+                            "max_db": round(max_db_val, 2) if max_db_val is not None else None,
+                            "word_count": len(clip_words),
+                        })
+                        log_err(
+                            f"[skip] probe {probe_idx} [{cand.start:.1f}s..{cand.end:.1f}s] rejected: "
+                            f"{reject_reason} (max_db={max_db_val:.1f}, words={len(clip_words)})"
+                        )
+                        if cfg.queue.cleanup_temp:
+                            _cleanup_paths([
+                                p for p in (seg_file, seg_wav)
+                                if p is not None and p not in probe_temp_refcounts
+                            ])
+                        continue
+
+                    # Post-ASR dynamic window tightening
+                    rel_words = [
+                        WordTiming(
+                            start=round(w.start - orig_r_start, 3),
+                            end=round(w.end - orig_r_start, 3),
+                            word=w.word,
+                            prob=w.prob,
+                        )
+                        for w in clip_words
+                    ]
+                    rel_audio_bins = [
+                        {**b, "t": round(float(b["t"]) - orig_r_start, 3)}
+                        for b in clip_audio_bins
+                        if isinstance(b, dict) and "t" in b
+                    ]
+                    rel_peak = (
+                        round(cand.peak - cand.start, 3)
+                        if cand.peak is not None and cand.start <= cand.peak <= cand.end
+                        else None
+                    )
+                    t_start, t_end = tighten_clip_window_post_asr(
+                        rel_words,
+                        rel_audio_bins,
+                        seg_dur,
+                        peak_rel=rel_peak,
+                        min_dur=cfg.detection.min_duration_sec,
+                        max_dur=cfg.detection.max_duration_sec,
+                        target_dur=target_len,
+                        snap_sentences=cfg.detection.snap_to_sentence,
+                    )
+                    if cfg.detection.strict_duration:
+                        t_dur = t_end - t_start
+                        if (
+                            t_dur < cfg.detection.min_duration_sec - 1e-6
+                            or t_dur > cfg.detection.max_duration_sec + 1e-6
+                        ):
+                            t_start, t_end = 0.0, seg_dur
+
+                    r_start = round(orig_r_start + t_start, 3)
+                    r_end = round(orig_r_start + t_end, 3)
+                    cand_eff_start = round(cand.start + t_start, 3)
+                    cand_eff_end = round(cand.start + t_end, 3)
+                    if t_start > 0.0 or t_end < seg_dur:
+                        clip_words = [
+                            w for w in clip_words
+                            if w.end > r_start - 0.05 and w.start < r_end + 0.05
+                        ]
+                        clip_audio_bins = [
+                            b for b in clip_audio_bins
+                            if "t" in b and (r_start - 0.5) <= float(b["t"]) <= (r_end + 0.5)
+                        ]
+                        clip_scenes = [s for s in clip_scenes if r_start <= s <= r_end]
+                        if clip_peak is not None:
+                            clip_peak = round(max(r_start, min(r_end, clip_peak)), 3)
+
+                    abs_audio_bins = [
+                        {**b, "t": round(float(b["t"]) - orig_r_start + cand.start, 3)}
+                        for b in clip_audio_bins
+                        if isinstance(b, dict) and "t" in b
+                    ]
+                    abs_words = [
+                        WordTiming(
+                            start=round(w.start - orig_r_start + cand.start, 3),
+                            end=round(w.end - orig_r_start + cand.start, 3),
+                            word=w.word,
+                            prob=w.prob,
+                        )
+                        for w in clip_words
+                    ]
+
+                    dq: dict[str, Any] | None = None
+                    is_generic_hook = False
+                    if clip_words:
+                        dq = compute_dialogue_quality(clip_words, r_start, r_end)
+                        heuristic_hook = derive_hook_text(
+                            clip_words,
+                            r_start,
+                            r_end,
+                            peak=clip_peak,
+                            audio_bins=clip_audio_bins or None,
+                            detection=cfg.detection,
+                            use_llm=False,
+                        )
+                        eff_hook_fb = str(
+                            getattr(cfg.detection, "hook_fallback", "WAIT FOR IT") or "WAIT FOR IT"
+                        ).strip().upper()
+                        norm_hook = str(heuristic_hook or "").strip().upper()
+                        is_generic_hook = (
+                            (not norm_hook)
+                            or norm_hook == "WAIT FOR IT"
+                            or norm_hook == eff_hook_fb
+                        )
+                    is_filler_probe = bool(dq is not None and dq.get("is_repetitive_filler"))
+                    if is_filler_probe and dq is not None:
+                        log_err(
+                            f"[info] probe {probe_idx} [{cand.start:.1f}s..{cand.end:.1f}s] flagged repetitive_filler "
+                            f"(unique={dq['unique_words']}, div={dq['lexical_diversity']:.2f}, "
+                            f"top_share={dq['top_token_share']:.2f}); continuing search"
+                        )
+                    else:
+                        strong_qualified_count += 1
+
+                    for p in (seg_file, seg_wav):
+                        if p is not None:
+                            probe_temp_refcounts[p] = probe_temp_refcounts.get(p, 0) + 1
+
+                    qualified_probes.append({
+                        "cand": cand,
+                        "seg_file": seg_file,
+                        "seg_wav": seg_wav,
+                        "render_src": render_src,
+                        "orig_r_start": orig_r_start,
+                        "orig_r_end": orig_r_end,
+                        "r_start": r_start,
+                        "r_end": r_end,
+                        "cand_eff_start": cand_eff_start,
+                        "cand_eff_end": cand_eff_end,
+                        "clip_words": clip_words,
+                        "clip_scenes": clip_scenes,
+                        "clip_audio_bins": clip_audio_bins,
+                        "clip_peak": clip_peak,
+                        "abs_audio_bins": abs_audio_bins,
+                        "abs_words": abs_words,
+                        "probed_with_model": probed_with_model,
+                        "asr_glossary": asr_glossary,
+                        "dialogue_quality": dq,
+                        "is_generic_hook": is_generic_hook,
+                    })
+                except PipelineCancelledError:
+                    if cfg.queue.cleanup_temp:
+                        _cleanup_paths([
+                            p for p in (seg_file, seg_wav)
+                            if p is not None and p not in probe_temp_refcounts
+                        ])
+                    raise
+                except Exception as probe_exc:  # noqa: BLE001
+                    if cfg.queue.cleanup_temp:
+                        _cleanup_paths([
+                            p for p in (seg_file, seg_wav)
+                            if p is not None and p not in probe_temp_refcounts
+                        ])
+                    if cancel_check is not None and cancel_check():
+                        raise PipelineCancelledError("Cancelled by user") from probe_exc
+                    errors.append({
+                        "clip_index": probe_idx,
+                        "start": cand.start,
+                        "end": cand.end,
+                        "error": str(probe_exc),
+                    })
+                    log_err(f"[error] probe {probe_idx} failed: {probe_exc}")
+
+            if not qualified_probes:
+                candidates = []
+            else:
+                pooled_audio_bins: list[dict[str, float]] = []
+                for q in qualified_probes:
+                    pooled_audio_bins.extend(q["abs_audio_bins"])
+                pooled_audio_bins.sort(key=lambda b: float(b.get("t", 0.0)))
+
+                re_scored_cands: list[Any] = []
+                probe_buckets: dict[tuple[float, float, float, float], list[dict[str, Any]]] = {}
+                for q in qualified_probes:
+                    orig_cand = q["cand"]
+                    q_start = q["cand_eff_start"]
+                    q_end = q["cand_eff_end"]
+                    q_dur = max(1.0, q_end - q_start)
+                    q_abs_audio = q["abs_audio_bins"]
+                    q_abs_words = q["abs_words"]
+                    q_peak = round(
+                        max(
+                            q_start,
+                            min(
+                                q_end,
+                                orig_cand.peak if orig_cand.peak is not None else 0.5 * (q_start + q_end),
+                            ),
+                        ),
+                        2,
+                    )
+                    if q_abs_audio or q_abs_words:
+                        breakdown = _compute_score_breakdown(
+                            start=q_start,
+                            end=q_end,
+                            audio_bins=(pooled_audio_bins if q_abs_audio else None),
+                            chat_bins=(chat_bins or None),
+                            words=(q_abs_words or None),
+                            hook_keywords=cfg.detection.hook_keywords,
+                            voice_bookmark=False,
+                            heatmap=(heatmap or None),
+                        )
+                        vir = float(breakdown.get("virality", 0.0))
+                        if q_abs_audio:
+                            q_dbs = [float(b.get("db", -60.0)) for b in q_abs_audio if "db" in b]
+                            if len(q_dbs) >= 2:
+                                db_range = max(q_dbs) - min(q_dbs)
+                                if db_range < 3.0 and max(q_dbs) < -20.0:
+                                    vir = max(0.0, vir - 6.0)
+                        if cfg.asr.enabled and not no_asr:
+                            wps = len(q_abs_words) / q_dur
+                            if wps < 0.6:
+                                vir = max(0.0, vir - 5.0)
+                        q_dq = q.get("dialogue_quality")
+                        if q_dq is not None and q_dq.get("word_count", 0) > 0:
+                            if q_dq["is_repetitive_filler"]:
+                                vir = max(0.0, vir - 16.0)
+                            elif q_dq["sustained_coverage"] < 0.45:
+                                vir = max(0.0, vir - 7.0)
+                            if q.get("is_generic_hook") and q_dq["word_count"] >= 6:
+                                vir = max(0.0, vir - 5.0)
+                            if (
+                                not q_dq["is_repetitive_filler"]
+                                and q_dq["unique_content_words"] >= 16
+                                and q_dq["sustained_coverage"] >= 0.60
+                            ):
+                                vir = min(99.5, vir + 6.0)
+                            breakdown["dialogue_score"] = q_dq["dialogue_score"]
+                            breakdown["is_repetitive_filler"] = q_dq["is_repetitive_filler"]
+                            breakdown["dialogue_quality"] = {
+                                "unique_words": q_dq["unique_words"],
+                                "unique_content_words": q_dq["unique_content_words"],
+                                "lexical_diversity": q_dq["lexical_diversity"],
+                                "top_token_share": q_dq["top_token_share"],
+                                "sustained_coverage": q_dq["sustained_coverage"],
+                                "dialogue_score": q_dq["dialogue_score"],
+                                "is_repetitive_filler": q_dq["is_repetitive_filler"],
+                            }
+                        breakdown["virality"] = round(max(0.0, min(100.0, vir)), 1)
+                        new_score = round(breakdown["virality"] / 10.0, 3)
+                    else:
+                        breakdown = dict(orig_cand.score_breakdown or {})
+                        new_score = orig_cand.score
+
+                    updated_cand = replace(
+                        orig_cand,
+                        start=q_start,
+                        end=q_end,
+                        peak=q_peak,
+                        score=new_score,
+                        score_breakdown=breakdown,
+                    )
+                    q["cand"] = updated_cand
+                    re_scored_cands.append(updated_cand)
+                    b_key = (updated_cand.start, updated_cand.end, updated_cand.peak, updated_cand.score)
+                    probe_buckets.setdefault(b_key, []).append(q)
+
+                ranked_cands = rank_and_highlight_candidates(
+                    re_scored_cands,
+                    highlight_top_k=cfg.detection.highlight_top_k,
+                )
+                if eff_max_clips > 0:
+                    ranked_cands = ranked_cands[:eff_max_clips]
+
+                winner_probes: list[dict[str, Any]] = []
+                winner_ids: set[int] = set()
+                for rc in ranked_cands:
+                    b_key = (rc.start, rc.end, rc.peak, rc.score)
+                    q_entry = probe_buckets[b_key].pop(0)
+                    q_entry["cand"] = rc
+                    winner_probes.append(q_entry)
+                    winner_ids.add(id(q_entry))
+
+                for q in qualified_probes:
+                    if id(q) not in winner_ids:
+                        _release_probe_temps([q["seg_file"], q["seg_wav"]])
+
+                candidates = [wq["cand"] for wq in winner_probes]
+                probed_by_idx = {idx: wq for idx, wq in enumerate(winner_probes, start=1)}
+
+        if cfg.bg_music.enabled and candidates:
+            _run_bg = resolve_bg_music_config(cfg.bg_music)
+            _run_bg_dir = cfg.resolve_path(_run_bg.track_dir)
+            _run_bg_mood = (
+                _run_bg.presets[_run_bg.preset].mood_dir
+                if _run_bg.preset in _run_bg.presets
+                else _run_bg.preset
+            )
+            if (
+                select_bg_music_track(
+                    _run_bg_dir,
+                    selection=_run_bg.selection,
+                    preset=_run_bg_mood,
+                    track=_run_bg.track,
+                    round_robin_idx=0,
+                )
+                is None
+            ):
+                log_err(
+                    f"[info] bg_music enabled but no tracks found in {_run_bg_dir} "
+                    f"(preset={_run_bg.preset!r}); using ambient_fallback={_run_bg.ambient_fallback}"
+                )
+
         model_path = cfg.resolve_model(cfg.reframe.det_model)
         seg_model_path = cfg.resolve_model(cfg.reframe.seg_model)
         if eff_mode in ("track", "greenscreen", "split", "dynamic") and candidates:
+            _report("reframing", 0.45)
+            _check_cancel()
             from ultralytics import YOLO
 
             yolo_det = YOLO(str(model_path))
 
-        manifest: list[dict[str, Any]] = []
-        skipped: list[dict[str, Any]] = []
-        errors: list[dict[str, Any]] = []
         render_t0 = time.monotonic()
         total_cands = max(1, len(candidates))
         eff_workers = max(1, min(4, int(cfg.render.render_workers)))
@@ -1841,93 +2758,175 @@ def run_pipeline(
             cand: Any,
             *,
             yolo_lock: threading.Lock | None = None,
+            on_render_start: Callable[[], None] | None = None,
         ) -> tuple[str, Any]:
             if cancel_check is not None and cancel_check():
                 return ("cancelled", None)
+            probed = probed_by_idx.get(idx)
             dur = round(cand.end - cand.start, 3)
             seg_file: Path | None = None
             seg_wav: Path | None = None
             try:
-                if url_mode:
-                    seg_file = download_video_section(
-                        source,
-                        cand.start,
-                        cand.end,
-                        wdir / "sections",
-                        stem=f"{src_stem}_clip{idx}",
-                    )
-                    render_src = seg_file
-                    r_start = 0.0
-                    r_end = dur
-                    clip_words = [
-                        WordTiming(start=round(w.start - cand.start, 3), end=round(w.end - cand.start, 3), word=w.word, prob=w.prob)
-                        for w in words
-                        if w.end > cand.start and w.start < cand.end
-                    ]
-                    clip_scenes = [
-                        round(s - cand.start, 3)
-                        for s in scenes
-                        if cand.start <= s <= cand.end
-                    ]
-                    clip_audio_bins = [
-                        {**b, "t": round(float(b["t"]) - cand.start, 3)}
-                        for b in audio_bins
-                        if "t" in b and cand.start <= float(b["t"]) <= cand.end
-                    ]
-                    clip_peak = (
-                        round(cand.peak - cand.start, 3)
-                        if cand.peak is not None and cand.start <= cand.peak <= cand.end
-                        else None
-                    )
-                else:
-                    render_src = analysis_src
-                    r_start = cand.start
-                    r_end = cand.end
-                    clip_words = [
-                        w
-                        for w in words
-                        if w.end >= (r_start - 1.0) and w.start <= (r_end + 1.0)
-                    ]
-                    clip_scenes = scenes
-                    clip_audio_bins = audio_bins
-                    clip_peak = cand.peak
-
-                if (chat_only or heatmap_fast_path) and has_audio_stream(render_src) and (
-                    (cfg.asr.enabled and not no_asr) or heatmap_fast_path or twitch_chat_fast_path
-                ):
-                    seg_wav = wdir / f"{src_stem}_clip{idx}.wav"
-                    subprocess.run(
-                        [
-                            "ffmpeg", "-y", "-ss", f"{r_start:.3f}", "-t", f"{dur:.3f}",
-                            "-i", str(render_src), "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
-                            str(seg_wav),
-                        ],
-                        check=True,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-                    if (heatmap_fast_path or twitch_chat_fast_path) and not clip_audio_bins:
-                        clip_audio_bins = compute_audio_bins(seg_wav)
-                    if cfg.asr.enabled and not no_asr:
-                        glossary = harvest_asr_glossary(
-                            render_src,
-                            info_json=eff_info_json,
-                            chat_messages=chat_messages,
-                            extra_hotwords=eff_asr.hotwords,
-                            ocr_vocab=eff_asr.ocr_vocab,
-                            start=r_start,
-                            duration=dur,
+                if probed is not None:
+                    seg_file = probed["seg_file"]
+                    seg_wav = probed["seg_wav"]
+                    render_src = probed["render_src"]
+                    r_start = probed["r_start"]
+                    r_end = probed["r_end"]
+                    cand_eff_start = probed["cand_eff_start"]
+                    cand_eff_end = probed["cand_eff_end"]
+                    dur = round(r_end - r_start, 3)
+                    clip_words = probed["clip_words"]
+                    clip_scenes = probed["clip_scenes"]
+                    clip_audio_bins = probed["clip_audio_bins"]
+                    clip_peak = probed["clip_peak"]
+                    probed_model = str(probed.get("probed_with_model") or eff_asr.model)
+                    if (
+                        probed_model != eff_asr.model
+                        and cfg.asr.enabled
+                        and not no_asr
+                        and seg_wav is not None
+                        and seg_wav.is_file()
+                    ):
+                        orig_r_start = float(probed.get("orig_r_start", 0.0))
+                        glossary = probed.get("asr_glossary")
+                        if glossary is None:
+                            glossary = harvest_asr_glossary(
+                                render_src,
+                                info_json=eff_info_json,
+                                chat_messages=chat_messages,
+                                extra_hotwords=eff_asr.hotwords,
+                                ocr_vocab=eff_asr.ocr_vocab,
+                                start=r_start,
+                                duration=dur,
+                            )
+                        log_err(
+                            f"[info] Stage 2 ASR upgrade for clip {idx}: "
+                            f"{probed_model} -> {eff_asr.model}"
                         )
-                        raw_seg_words = transcribe_audio(seg_wav, asr_config=eff_asr, hotwords=glossary)
-                        clip_words = [
+                        upgraded_raw = transcribe_audio(
+                            seg_wav,
+                            asr_config=eff_asr,
+                            hotwords=glossary,
+                        )
+                        upgraded_words = [
                             WordTiming(
-                                start=round(w.start + r_start, 3),
-                                end=round(w.end + r_start, 3),
+                                start=round(w.start + orig_r_start, 3),
+                                end=round(w.end + orig_r_start, 3),
                                 word=w.word,
                                 prob=w.prob,
                             )
-                            for w in raw_seg_words
+                            for w in upgraded_raw
                         ]
+                        clip_words = [
+                            w for w in upgraded_words
+                            if w.end > r_start - 0.05 and w.start < r_end + 0.05
+                        ]
+                else:
+                    cand_eff_start = cand.start
+                    cand_eff_end = cand.end
+                    if url_mode:
+                        seg_file = download_video_section(
+                            source,
+                            cand.start,
+                            cand.end,
+                            wdir / "sections",
+                            stem=f"{src_stem}_clip{idx}",
+                        )
+                        render_src = seg_file
+                        r_start = 0.0
+                        r_end = dur
+                        clip_words = [
+                            WordTiming(start=round(w.start - cand.start, 3), end=round(w.end - cand.start, 3), word=w.word, prob=w.prob)
+                            for w in words
+                            if w.end > cand.start and w.start < cand.end
+                        ]
+                        clip_scenes = [
+                            round(s - cand.start, 3)
+                            for s in scenes
+                            if cand.start <= s <= cand.end
+                        ]
+                        clip_audio_bins = [
+                            {**b, "t": round(float(b["t"]) - cand.start, 3)}
+                            for b in audio_bins
+                            if "t" in b and cand.start <= float(b["t"]) <= cand.end
+                        ]
+                        clip_peak = (
+                            round(cand.peak - cand.start, 3)
+                            if cand.peak is not None and cand.start <= cand.peak <= cand.end
+                            else None
+                        )
+                    else:
+                        render_src = analysis_src
+                        r_start = cand.start
+                        r_end = cand.end
+                        clip_words = [
+                            w
+                            for w in words
+                            if w.end >= (r_start - 1.0) and w.start <= (r_end + 1.0)
+                        ]
+                        clip_scenes = scenes
+                        clip_audio_bins = audio_bins
+                        clip_peak = cand.peak
+
+                    if (chat_only or heatmap_fast_path or twitch_chat_fast_path) and has_audio_stream(render_src) and (
+                        (cfg.asr.enabled and not no_asr) or heatmap_fast_path or twitch_chat_fast_path
+                    ):
+                        seg_wav = wdir / f"{src_stem}_clip{idx}.wav"
+                        subprocess.run(
+                            [
+                                "ffmpeg", "-y", "-ss", f"{r_start:.3f}", "-t", f"{dur:.3f}",
+                                "-i", str(render_src), "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
+                                str(seg_wav),
+                            ],
+                            check=True,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        if (heatmap_fast_path or twitch_chat_fast_path) and not clip_audio_bins:
+                            clip_audio_bins = compute_audio_bins(seg_wav)
+                        if cfg.asr.enabled and not no_asr:
+                            glossary = harvest_asr_glossary(
+                                render_src,
+                                info_json=eff_info_json,
+                                chat_messages=chat_messages,
+                                extra_hotwords=eff_asr.hotwords,
+                                ocr_vocab=eff_asr.ocr_vocab,
+                                start=r_start,
+                                duration=dur,
+                            )
+                            raw_seg_words = transcribe_audio(seg_wav, asr_config=eff_asr, hotwords=glossary)
+                            clip_words = [
+                                WordTiming(
+                                    start=round(w.start + r_start, 3),
+                                    end=round(w.end + r_start, 3),
+                                    word=w.word,
+                                    prob=w.prob,
+                                )
+                                for w in raw_seg_words
+                            ]
+
+                cand_hook, cand_story_setup, cand_trim_sec = _maybe_generate_llm_hook_and_setup(
+                    explicit_hook=hook,
+                    fallback_hook=cand.hook or "",
+                    words=clip_words,
+                    clip_start=r_start,
+                    clip_end=r_end,
+                    peak=clip_peak,
+                    audio_bins=clip_audio_bins,
+                    cfg=cfg,
+                    chat_messages=chat_messages,
+                    abs_start=cand_eff_start,
+                    abs_end=cand_eff_end,
+                )
+                if cand_trim_sec is not None and cand_trim_sec > 0.0:
+                    rem_dur = r_end - (r_start + cand_trim_sec)
+                    if (not cfg.detection.strict_duration and rem_dur >= 0.5) or (
+                        cfg.detection.strict_duration and rem_dur >= cfg.detection.min_duration_sec
+                    ):
+                        r_start = round(r_start + cand_trim_sec, 3)
+                        cand_eff_start = round(cand_eff_start + cand_trim_sec, 3)
+                        dur = round(r_end - r_start, 3)
 
                 out_mp4 = odir / f"{src_stem}_clip{idx}_{int(dur)}s.mp4"
                 cand_vir = float((cand.score_breakdown or {}).get("virality", 0.0))
@@ -1936,7 +2935,11 @@ def run_pipeline(
                     if cand.highlighted and cfg.detection.highlight_top_k > 0
                     else ""
                 )
-                lock_kwargs: dict[str, Any] = {"yolo_lock": yolo_lock} if yolo_lock is not None else {}
+                extra_kwargs: dict[str, Any] = {}
+                if yolo_lock is not None:
+                    extra_kwargs["yolo_lock"] = yolo_lock
+                if on_render_start is not None:
+                    extra_kwargs["on_render_start"] = on_render_start
                 item = _render_one_clip(
                     video_path=render_src,
                     clip_start=r_start,
@@ -1945,7 +2948,7 @@ def run_pipeline(
                     work_dir=wdir,
                     config=cfg,
                     mode=eff_mode,
-                    hook=hook or cand.hook,
+                    hook=cand_hook,
                     cam_box_tuple=cam_box_tuple,
                     logo_box_tuple=logo_box_tuple,
                     words=clip_words,
@@ -1966,17 +2969,21 @@ def run_pipeline(
                     seg_model_path=seg_model_path,
                     fps_override=fps,
                     clip_index=idx - 1,
-                    export_kits=export_kits,
+                    export_kits=eff_export_kits,
                     on_process_start=on_process_start,
                     on_process_end=on_process_end,
                     cancel_check=cancel_check,
                     layout_cuts=layout_cuts,
                     credit_text=resolved_credit_text,
                     credit_platform=resolved_credit_platform,
-                    **lock_kwargs,
+                    story_setup=cand_story_setup,
+                    campaign=campaign_name,
+                    meta_start=cand_eff_start,
+                    meta_end=cand_eff_end,
+                    **extra_kwargs,
                 )
-                item["start"] = cand.start
-                item["end"] = cand.end
+                item["start"] = cand_eff_start
+                item["end"] = cand_eff_end
                 return ("ok", (item, out_mp4, cand_vir, cand_badge))
             except PipelineCancelledError:
                 return ("cancelled", None)
@@ -1988,8 +2995,7 @@ def run_pipeline(
                     {"clip_index": idx, "start": cand.start, "end": cand.end, "error": str(clip_exc)},
                 )
             finally:
-                if cfg.queue.cleanup_temp:
-                    _cleanup_paths([seg_file, seg_wav])
+                _release_probe_temps([seg_file, seg_wav])
 
         if eff_workers <= 1 or len(candidates) <= 1:
             for idx, cand in enumerate(candidates, start=1):
@@ -2002,8 +3008,17 @@ def run_pipeline(
                         "errors": errors,
                         "error": "Cancelled by user",
                     }
-                _report("rendering", round(0.45 + 0.50 * ((idx - 1) / total_cands), 3))
-                status_tag, payload = _process_candidate(idx, cand)
+                _report("reframing", round(0.45 + 0.45 * ((idx - 1) / total_cands), 3))
+                render_mid_pct = round(0.45 + 0.45 * ((idx - 0.5) / total_cands), 3)
+                status_tag, payload = _process_candidate(
+                    idx,
+                    cand,
+                    on_render_start=(
+                        (lambda pct=render_mid_pct: _report("rendering", pct))
+                        if progress_cb is not None
+                        else None
+                    ),
+                )
                 if status_tag == "cancelled":
                     return {
                         "ok": False,
@@ -2021,7 +3036,7 @@ def run_pipeline(
                     elapsed = time.monotonic() - render_t0
                     avg_per_clip = elapsed / idx
                     rem_eta = round(avg_per_clip * max(0, len(candidates) - idx), 1)
-                    _report("rendering", round(0.45 + 0.50 * (idx / total_cands), 3), rem_eta)
+                    _report("rendering", round(0.45 + 0.45 * (idx / total_cands), 3), rem_eta)
                     badge_log = f"[★ {cand_badge}] " if cand_badge else ""
                     log_err(
                         f"[ok] {badge_log}{out_mp4} ({cand.start:.2f}s -> {cand.end:.2f}s, "
@@ -2031,27 +3046,41 @@ def run_pipeline(
                     errors.append(payload)
                     log_err(f"[error] clip {idx} failed: {payload['error']}")
         else:
-            _report("rendering", 0.45)
+            _report("reframing", 0.45)
             yolo_lock = threading.Lock()
             state_lock = threading.Lock()
             results_by_idx: dict[int, tuple[str, Any]] = {}
             completed_count = 0
+            rendering_started = False
             cancelled_flag = False
 
+            def _mark_rendering_started() -> None:
+                nonlocal rendering_started
+                with state_lock:
+                    if not rendering_started:
+                        rendering_started = True
+                        _report("rendering", round(0.45 + 0.45 * (0.25 / total_cands), 3))
+
             def _run_worker(idx: int, cand: Any) -> tuple[int, str, Any]:
-                nonlocal completed_count
-                status_tag, payload = _process_candidate(idx, cand, yolo_lock=yolo_lock)
+                nonlocal completed_count, rendering_started
+                status_tag, payload = _process_candidate(
+                    idx,
+                    cand,
+                    yolo_lock=yolo_lock,
+                    on_render_start=_mark_rendering_started if progress_cb is not None else None,
+                )
                 if status_tag == "ok":
                     item, out_mp4, cand_vir, cand_badge = payload
                     with state_lock:
                         completed_count += 1
                         done_n = completed_count
+                        rendering_started = True
                         if on_clip_done is not None:
                             on_clip_done(item)
                         elapsed = time.monotonic() - render_t0
                         avg_per_clip = elapsed / done_n
                         rem_eta = round(avg_per_clip * max(0, len(candidates) - done_n), 1)
-                        _report("rendering", round(0.45 + 0.50 * (done_n / total_cands), 3), rem_eta)
+                        _report("rendering", round(0.45 + 0.45 * (done_n / total_cands), 3), rem_eta)
                         badge_log = f"[★ {cand_badge}] " if cand_badge else ""
                         log_err(
                             f"[ok] {badge_log}{out_mp4} ({cand.start:.2f}s -> {cand.end:.2f}s, "
@@ -2099,6 +3128,8 @@ def run_pipeline(
                     "error": "Cancelled by user",
                 }
 
+        if not (errors and not manifest):
+            _report("packaging", 0.95)
         manifest = apply_virality_highlights(manifest, highlight_top_k=cfg.detection.highlight_top_k)
         for item in manifest:
             _sync_clip_meta_highlights(item)
@@ -2139,6 +3170,11 @@ def run_pipeline(
     finally:
         if cfg.queue.cleanup_temp:
             _cleanup_paths(temp_root_files)
+            with probe_cleanup_lock:
+                remaining_probe_temps = list(probe_temp_refcounts.keys())
+                probe_temp_refcounts.clear()
+            if remaining_probe_temps:
+                _cleanup_paths(remaining_probe_temps)
             if not url_mode and src_stem:
                 _cleanup_paths([wdir / f"{src_stem}.wav"])
         if yolo_det is not None:

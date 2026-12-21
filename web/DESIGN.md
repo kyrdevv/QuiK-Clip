@@ -1,4 +1,4 @@
-# QuiK-Clip — Design System Contract (`v3.3`)
+# QuiK-Clip — Design System Contract (`v3.4`)
 
 > Synthesis of **Raycast** (obsidian local power-tool energy + rare crimson signal), **Linear** (precision 1px hairline hierarchy, tabular telemetry, dense engineering clarity), and **Runway** (media-first cinema framing where real 9:16 clip footage leads and chrome recedes).
 
@@ -126,8 +126,8 @@ Sub-300ms, GPU-composited (`transform`, `opacity`, `color`, `background-color`, 
 1. **Retire all 8 stacked React Bits effects**: No `ClickSpark`, `SoftAurora` WebGL canvas, `SplashCursor`, `DecryptedText`, `BlurText`, `ShinyText`, `Particles`, or `GlitchText`. Restrained CSS + purposeful `motion/react` layout/tab transitions only.
 2. **No hero bloom mud**: `.hero-horizon-bloom` (orange/crimson horizontal radial haze) is deleted permanently — subtitles and lead copy sit on clean obsidian `#09080C`.
 3. **Zero nested cards**: Never place a bordered card inside another bordered card; use surface contrast or spacing instead.
-4. **No tracked uppercase eyebrow slop**: Section labels use sentence case, `Plus Jakarta Sans` or `JetBrains Mono` (only for technical tags like `v3.3.0` / `MCP`), zero wide tracking.
+4. **No tracked uppercase eyebrow slop**: Section labels use sentence case, `Plus Jakarta Sans` or `JetBrains Mono` (only for technical tags like `v3.4.0` / `MCP`), zero wide tracking.
 5. **No decorative dots or middle-dot strings**: `.rec-dot` is strictly reserved for the live 9:16 NLE monitor bezel; never use pulsing dots on badges or marketing headers, and never join metadata with `·`.
 6. **One primary filled button per viewport**: Secondary actions stay obsidian hairline (`.btn-secondary`).
-7. **Zero invented proof**: Every metric, tool count (`12` FastMCP tools), codec, and workflow step must match real QuiK-Clip v3.3.0 capabilities.
+7. **Zero invented proof**: Every metric, tool count (`12` FastMCP tools), codec, and workflow step must match real QuiK-Clip v3.4.0 capabilities.
 8. **Zero emojis as icons**: Use crisp `lucide-react` strokes (`strokeWidth={1.5}`–`1.75`) or real brand SVGs.

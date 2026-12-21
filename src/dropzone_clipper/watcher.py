@@ -165,6 +165,7 @@ def watch_folder(
     once: bool = False,
     max_retries: int = _DEFAULT_MAX_RETRIES,
     on_clip: Callable[[dict[str, Any]], None] | None = None,
+    campaign_profile: Any | None = None,
 ) -> list[dict[str, Any]]:
     """Watch an OBS replay/recordings folder and auto-clip newly settled video files."""
     watch_dir = Path(folder).expanduser().resolve()
@@ -267,6 +268,7 @@ def watch_folder(
                         max_clips=max_clips,
                         no_asr=no_asr,
                         export_kits=export_kits,
+                        **({"campaign_profile": campaign_profile} if campaign_profile is not None else {}),
                     )
                     if isinstance(raw, dict):
                         entry: dict[str, Any] = {"source": str(video_path), **raw}

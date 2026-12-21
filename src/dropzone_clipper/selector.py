@@ -9,11 +9,14 @@ import re
 import sys
 import urllib.request
 from bisect import bisect_left, bisect_right
+from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
 import numpy as np
 
+from .censor import contains_profanity
 from .config import DetectionConfig
 from .signals import WordTiming, merge_subwords
 
@@ -64,7 +67,7 @@ class ClipCandidate:
     score: float
     hook: str = ""
     reason: str = ""
-    score_breakdown: dict[str, float] = field(default_factory=dict)
+    score_breakdown: dict[str, Any] = field(default_factory=dict)
     virality_rank: int = 0
     highlighted: bool = False
 
@@ -280,6 +283,115 @@ _INTERJECTION_WORDS = {
 
 _TRAILING_ADDRESS_FILLERS = {"bro", "bruh", "chat", "man", "guys", "yo"}
 
+_DIALOGUE_ALPHA_RE = re.compile(r"[a-z]+")
+
+_DIALOGUE_FILLER_STOPWORDS: frozenset[str] = frozenset({
+    "yo", "yeah", "yea", "uh", "um", "oh", "ah", "hey", "go", "in", "out",
+    "up", "no", "yes", "ok", "okay", "wait", "watch", "man", "bro", "bruh",
+    "like", "just", "the", "a", "an", "to", "of", "and", "is", "it", "im",
+    "for", "on", "at", "my", "me", "we", "you", "your", "this", "that",
+})
+
+
+def compute_dialogue_quality(
+    words: Sequence[WordTiming],
+    start: float,
+    end: float,
+) -> dict[str, Any]:
+    """Score lexical diversity, crowd-filler repetition, and sustained speech coverage in [start, end]."""
+    neutral: dict[str, Any] = {
+        "word_count": 0,
+        "unique_words": 0,
+        "unique_content_words": 0,
+        "lexical_diversity": 0.0,
+        "top_token_share": 0.0,
+        "sustained_coverage": 0.0,
+        "dialogue_score": 50.0,
+        "is_repetitive_filler": False,
+    }
+    if not words or end <= start:
+        return neutral
+
+    merged = merge_subwords(list(words))
+    tokens: list[str] = []
+    token_times: list[float] = []
+    for w in merged:
+        if w.end <= start or w.start >= end:
+            continue
+        cleaned = (w.word or "").lower().replace("'", "").replace("\u2019", "")
+        extracted = _DIALOGUE_ALPHA_RE.findall(cleaned)
+        if not extracted:
+            continue
+        t_mid = max(start, min(end, 0.5 * (float(w.start) + float(w.end))))
+        for tok in extracted:
+            tokens.append(tok)
+            token_times.append(t_mid)
+
+    word_count = len(tokens)
+    if word_count == 0:
+        return neutral
+
+    unique_word_set = {t for t in tokens if len(t) >= 2 or t == "i"}
+    unique_words = len(unique_word_set)
+    unique_content_words = sum(
+        1 for t in unique_word_set if len(t) >= 2 and t not in _DIALOGUE_FILLER_STOPWORDS
+    )
+    lexical_diversity = round(unique_words / float(word_count), 4)
+
+    unigram_counts = Counter(tokens)
+    top_unigram_share = max(unigram_counts.values()) / float(word_count)
+    if word_count >= 2:
+        bigram_counts = Counter(zip(tokens, tokens[1:]))
+        top_bigram_share = (2.0 * max(bigram_counts.values())) / float(word_count)
+    else:
+        top_bigram_share = 0.0
+    top_token_share = round(min(1.0, max(top_unigram_share, top_bigram_share)), 4)
+
+    n_buckets = max(1, int(math.ceil((end - start) / 5.0)))
+    bucket_counts = [0] * n_buckets
+    for t_mid in token_times:
+        b_idx = min(n_buckets - 1, max(0, int((t_mid - start) / 5.0)))
+        bucket_counts[b_idx] += 1
+    sustained_coverage = round(
+        sum(1 for c in bucket_counts if c >= 2) / float(n_buckets),
+        4,
+    )
+
+    is_repetitive_filler = bool(
+        word_count >= 10
+        and (
+            unique_words < 8
+            or lexical_diversity < 0.32
+            or top_token_share >= 0.42
+            or unique_content_words < 5
+        )
+    )
+
+    content_part = min(1.0, unique_content_words / 24.0)
+    div_part = min(1.0, lexical_diversity / 0.65)
+    cov_part = max(0.0, min(1.0, sustained_coverage))
+    non_rep_part = max(0.0, min(1.0, 1.0 - top_token_share))
+    raw_score = 100.0 * (
+        0.35 * content_part
+        + 0.25 * div_part
+        + 0.20 * cov_part
+        + 0.20 * non_rep_part
+    )
+    if is_repetitive_filler:
+        raw_score = min(raw_score, 35.0)
+    dialogue_score = round(max(0.0, min(100.0, raw_score)), 1)
+
+    return {
+        "word_count": word_count,
+        "unique_words": unique_words,
+        "unique_content_words": unique_content_words,
+        "lexical_diversity": lexical_diversity,
+        "top_token_share": top_token_share,
+        "sustained_coverage": sustained_coverage,
+        "dialogue_score": dialogue_score,
+        "is_repetitive_filler": is_repetitive_filler,
+    }
+
 
 def _clean_token(word: str) -> str:
     return word.strip(",.?!;:\"'()-[]")
@@ -328,6 +440,11 @@ def derive_hook_text(
     peak: float | None = None,
     audio_bins: list[dict[str, float]] | None = None,
     detection: DetectionConfig | None = None,
+    *,
+    use_llm: bool = True,
+    reject_profanity: bool = False,
+    extra_profanity: Sequence[str] = (),
+    profanity_allowlist: Sequence[str] = (),
 ) -> str:
     """Derive a punchy 2-6 word uppercase hook banner, avoiding fragments and repetitive filler."""
     eff_fallback = detection.hook_fallback if detection is not None else fallback
@@ -436,12 +553,27 @@ def derive_hook_text(
             + (db_val + 40.0) * 0.05
         )
         candidate_text = " ".join(t.upper() for t in tokens).rstrip(",;:.-").strip()
+        if reject_profanity and candidate_text and contains_profanity(
+            candidate_text,
+            extra_words=extra_profanity,
+            allowlist=profanity_allowlist,
+        ):
+            continue
         if candidate_text and score >= min_accept_score and score > best_score:
             best_score = score
             best_phrase = candidate_text
 
     heuristic = best_phrase or eff_fallback
-    return enhance_hook_with_llm(words, clip_start, clip_end, heuristic, max_chars=max_chars)
+    if not use_llm:
+        return heuristic
+    enhanced = enhance_hook_with_llm(words, clip_start, clip_end, heuristic, max_chars=max_chars)
+    if reject_profanity and contains_profanity(
+        enhanced,
+        extra_words=extra_profanity,
+        allowlist=profanity_allowlist,
+    ):
+        return heuristic
+    return enhanced
 
 
 def enhance_hook_with_llm(
@@ -1298,11 +1430,12 @@ def _snap_chat_reaction_window(
         return round(start, 3), round(end, 3)
 
     peak_z = _chat_bin_eff_z(peak_bin)
-    elev_thresh = max(1.0, min(1.5, 0.35 * peak_z))
+    elev_thresh = max(1.0, min(1.8, 0.35 * peak_z))
+    max_steps = 3 if eff_bin_sec <= 5.0 else 2
 
     onset_idx = peak_idx
     steps_back = 0
-    while onset_idx > 0 and steps_back < 4:
+    while onset_idx > 0 and steps_back < max_steps:
         cur_t = float(chat_bins[onset_idx].get("t", 0.0))
         prev_t = float(chat_bins[onset_idx - 1].get("t", 0.0))
         if not (0.0 < (cur_t - prev_t) <= max_step):
@@ -1315,7 +1448,7 @@ def _snap_chat_reaction_window(
 
     tail_idx = peak_idx
     steps_fwd = 0
-    while tail_idx + 1 < len(chat_bins) and steps_fwd < 4:
+    while tail_idx + 1 < len(chat_bins) and steps_fwd < max_steps:
         cur_t = float(chat_bins[tail_idx].get("t", 0.0))
         next_t = float(chat_bins[tail_idx + 1].get("t", 0.0))
         if not (0.0 < (next_t - cur_t) <= max_step):
@@ -1367,6 +1500,209 @@ def _snap_chat_reaction_window(
     if eff_dur is not None:
         end = min(eff_dur, end)
     return round(start, 3), round(end, 3)
+
+
+def tighten_clip_window_post_asr(
+    clip_words: Sequence[WordTiming],
+    clip_audio_bins: Sequence[dict[str, Any]],
+    clip_dur: float,
+    *,
+    peak_rel: float | None = None,
+    min_dur: float = 18.0,
+    max_dur: float = 45.0,
+    target_dur: float = 32.0,
+    snap_sentences: bool = True,
+) -> tuple[float, float]:
+    """Tighten a downloaded clip window [0, clip_dur] using ASR words and audio energy bins.
+
+    Trims leading/trailing dead air, narrows overly long spans around the highest-energy
+    speech climax sub-window, and snaps to clean sentence boundaries while preserving
+    [min_dur, max_dur] and [0.0, clip_dur].
+    """
+    dur = max(0.0, float(clip_dur))
+    if dur <= 0.0:
+        return (0.0, 0.0)
+
+    eff_min = max(1.0, float(min_dur))
+    eff_max = max(eff_min, float(max_dur))
+    eff_target = max(eff_min, min(eff_max, float(target_dur)))
+    if dur <= eff_min + 0.5:
+        return (0.0, round(dur, 3))
+
+    merged = merge_subwords(list(clip_words)) if clip_words else []
+    valid_words = [
+        w for w in merged if float(w.end) > 0.0 and float(w.start) < dur and _clean_token(w.word)
+    ]
+    sorted_starts: list[float] = []
+    sorted_ends: list[float] = []
+    if snap_sentences and valid_words:
+        sorted_starts, sorted_ends = _build_boundary_anchors(valid_words, [])
+
+    # 1. Trim leading and trailing dead air without shrinking below min_dur
+    audible_ts = [
+        float(b["t"])
+        for b in clip_audio_bins
+        if isinstance(b, dict) and "t" in b and float(b.get("db", -60.0)) > -45.0
+    ]
+    if valid_words:
+        first_act = max(0.0, float(valid_words[0].start))
+        last_act = min(dur, float(valid_words[-1].end))
+        if clip_audio_bins:
+            dbs_arr = np.array(
+                [float(b.get("db", -60.0)) for b in clip_audio_bins if isinstance(b, dict) and "db" in b],
+                dtype=np.float32,
+            )
+            loud_thresh = (
+                -22.0
+                if dbs_arr.size < 3
+                else max(-22.0, float(np.median(dbs_arr)) + 6.0)
+            )
+            loud_ts = [
+                float(b["t"])
+                for b in clip_audio_bins
+                if isinstance(b, dict) and "t" in b and float(b.get("db", -60.0)) > loud_thresh
+            ]
+            if loud_ts:
+                first_act = min(first_act, max(0.0, min(loud_ts)))
+                last_act = max(last_act, min(dur, max(loud_ts) + 1.0))
+    elif audible_ts:
+        first_act = max(0.0, min(audible_ts))
+        last_act = min(dur, max(audible_ts) + 1.0)
+    else:
+        first_act = 0.0
+        last_act = dur
+
+    start = 0.0
+    end = dur
+    trimmed_start = max(0.0, first_act - 0.6)
+    trimmed_end = min(dur, last_act + 0.8)
+    if trimmed_end > trimmed_start:
+        if (trimmed_end - trimmed_start) >= eff_min:
+            start, end = trimmed_start, trimmed_end
+        else:
+            center = 0.5 * (trimmed_start + trimmed_end)
+            if peak_rel is not None and math.isfinite(float(peak_rel)):
+                p_r = max(0.0, min(dur, float(peak_rel)))
+                span_lo = min(trimmed_start, p_r)
+                span_hi = max(trimmed_end, p_r)
+                if (span_hi - span_lo) <= eff_min:
+                    center = 0.5 * (span_lo + span_hi)
+            start = max(0.0, center - 0.5 * eff_min)
+            end = min(dur, start + eff_min)
+            start = max(0.0, end - eff_min)
+
+    # 2. Narrow overly long spans around the highest-energy speech climax sub-window
+    tighten_trigger = min(eff_max, max(eff_target + 4.0, eff_min + 4.0))
+    if (end - start) > tighten_trigger and (valid_words or clip_audio_bins):
+        desired = max(eff_min, min(eff_max, min(eff_target, end - start)))
+        n_sec = max(1, int(math.ceil(dur)))
+        audio_score = np.zeros(n_sec, dtype=np.float32)
+        vr_arr = np.zeros(n_sec, dtype=np.float32)
+        if clip_audio_bins:
+            dbs = np.array(
+                [float(b.get("db", -60.0)) for b in clip_audio_bins if isinstance(b, dict) and "db" in b],
+                dtype=np.float32,
+            )
+            med_db, scale_db = _robust_scale(dbs)
+            for b in clip_audio_bins:
+                if not isinstance(b, dict) or "t" not in b:
+                    continue
+                idx = min(n_sec - 1, max(0, int(float(b["t"]))))
+                db_v = float(b.get("db", -60.0))
+                z_db = max(0.0, (db_v - med_db) / scale_db)
+                abs_e = max(0.0, min(1.0, (db_v + 45.0) / 35.0))
+                vr = max(0.0, min(1.0, float(b.get("voice_ratio", 0.5))))
+                audio_score[idx] = max(audio_score[idx], min(3.0, z_db) * 0.7 + abs_e * 1.5)
+                vr_arr[idx] = max(vr_arr[idx], vr)
+
+        word_score = np.zeros(n_sec, dtype=np.float32)
+        if valid_words:
+            clean_tokens = [_clean_token(w.word).lower() for w in valid_words]
+            parsed_kws = [tuple(k.strip().lower().split()) for k in DetectionConfig.hook_keywords if k.strip()]
+            for w in valid_words:
+                idx = min(n_sec - 1, max(0, int(float(w.start))))
+                word_score[idx] += 0.45
+                if w.word.rstrip("\"')").endswith(("!", "?")):
+                    word_score[idx] += 0.65
+            for kw_tokens in parsed_kws:
+                klen = len(kw_tokens)
+                if klen == 0 or klen > len(clean_tokens):
+                    continue
+                for i_tok in range(len(clean_tokens) - klen + 1):
+                    if tuple(clean_tokens[i_tok : i_tok + klen]) == kw_tokens:
+                        idx = min(n_sec - 1, max(0, int(float(valid_words[i_tok].start))))
+                        word_score[idx] += 1.6
+            word_score = np.minimum(word_score, 4.0)
+
+        win_start_lo = int(math.floor(start))
+        win_start_hi = int(math.floor(max(start, end - desired)))
+        best_s = start
+        best_e = min(end, start + desired)
+        best_val = -1e9
+        for cand_s_int in range(win_start_lo, win_start_hi + 1):
+            cand_s = max(start, float(cand_s_int))
+            cand_e = min(end, cand_s + desired)
+            if (cand_e - cand_s) < eff_min - 1e-6:
+                continue
+            s_i = min(n_sec - 1, max(0, int(math.floor(cand_s))))
+            e_i = min(n_sec, max(s_i + 1, int(math.ceil(cand_e))))
+            a_slice = audio_score[s_i:e_i]
+            w_slice = word_score[s_i:e_i]
+            v_slice = vr_arr[s_i:e_i]
+            a_val = (0.55 * float(np.max(a_slice)) + 0.45 * float(np.mean(a_slice))) if a_slice.size else 0.0
+            w_val = (float(np.mean(w_slice)) + 0.35 * float(np.max(w_slice))) if w_slice.size else 0.0
+            vr_val = float(np.mean(v_slice)) if v_slice.size else 0.0
+            peak_bonus = 0.0
+            if peak_rel is not None and math.isfinite(float(peak_rel)):
+                p_r = float(peak_rel)
+                if cand_s <= p_r <= cand_e:
+                    rel_pos = (p_r - cand_s) / max(1.0, cand_e - cand_s)
+                    peak_bonus = 1.2 if (0.40 <= rel_pos <= 0.88) else 0.7
+                else:
+                    dist = min(abs(p_r - cand_s), abs(p_r - cand_e))
+                    peak_bonus = max(0.0, 0.5 - dist * 0.05)
+            total = 1.4 * a_val + 1.1 * w_val + 0.6 * vr_val + peak_bonus
+            if total > best_val:
+                best_val = total
+                best_s = cand_s
+                best_e = cand_e
+        start, end = best_s, best_e
+
+    # 3. Snap to clean sentence boundaries and enforce strict bounds
+    if snap_sentences and valid_words:
+        start = max(0.0, _nearest_snap(start, sorted_starts, max_delta=2.5))
+        end = min(dur, max(start + 1.0, _nearest_snap(end, sorted_ends, max_delta=2.5)))
+        start, end = _clamp_and_snap_window(
+            start=start,
+            end=end,
+            duration=dur,
+            min_dur=eff_min,
+            max_dur=eff_max,
+            sorted_starts=sorted_starts,
+            sorted_ends=sorted_ends,
+            merged_words=valid_words,
+            snap_to_sentence=True,
+            snap_max_delta=2.5,
+        )
+    else:
+        start = max(0.0, min(dur, start))
+        end = max(start, min(dur, end))
+        if (end - start) > eff_max:
+            end = min(dur, start + eff_max)
+        if (end - start) < eff_min and dur >= eff_min:
+            end = min(dur, start + eff_min)
+            start = max(0.0, end - eff_min)
+
+    start = round(max(0.0, min(dur, start)), 3)
+    end = round(max(start, min(dur, end)), 3)
+    if dur >= eff_min and (end - start) < eff_min - 0.05:
+        end = round(min(dur, start + eff_min), 3)
+        start = round(max(0.0, end - eff_min), 3)
+    if (end - start) > eff_max:
+        end = round(min(dur, start + eff_max), 3)
+    if end <= start:
+        return (0.0, round(dur, 3))
+    return (start, end)
 
 
 def select_chat_spike_windows(

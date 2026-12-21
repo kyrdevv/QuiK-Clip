@@ -27,12 +27,33 @@ SOFTWARE.`;
 
 const PRIVACY_ITEMS = [
   {
-    title: '100% local processing',
+    title: '100% local processing & live telemetry',
     body: (
       <>
-        Video decoding, Whisper transcription, YOLOv11 tracking, FFmpeg rendering, and SQLite job
-        state run strictly on your device. No videos, audio, transcripts, or clips are ever
-        uploaded to QuiK-Clip servers.
+        Video decoding, Whisper transcription, YOLOv11 tracking, FFmpeg rendering, SQLite WAL job
+        state (
+        <code
+          translate="no"
+          className="rounded bg-bg-raised px-1.5 py-0.5 font-mono text-xs text-text-primary"
+        >
+          dropzone_jobs.db
+        </code>
+        ), and live SSE progress streaming (
+        <code
+          translate="no"
+          className="rounded bg-bg-raised px-1.5 py-0.5 font-mono text-xs text-text-primary"
+        >
+          /api/live
+        </code>
+        ,{' '}
+        <code
+          translate="no"
+          className="rounded bg-bg-raised px-1.5 py-0.5 font-mono text-xs text-text-primary"
+        >
+          /api/events
+        </code>
+        ) stay strictly on your device. No videos, audio, transcripts, or clips are ever uploaded
+        to QuiK-Clip servers.
       </>
     )
   },
@@ -40,8 +61,8 @@ const PRIVACY_ITEMS = [
     title: 'Zero telemetry and zero cookies',
     body: (
       <>
-        Neither QuiK-Clip nor this website collects analytics, usage metrics, tracking pixels,
-        cookies, or personal accounts.
+        Neither QuiK-Clip, the Live Production Dashboard, nor this website collects analytics,
+        usage metrics, tracking pixels, cookies, or accounts.
       </>
     )
   },
@@ -55,31 +76,87 @@ const PRIVACY_ITEMS = [
           className="rounded bg-bg-raised px-1.5 py-0.5 font-mono text-xs text-text-primary"
         >
           yt-dlp
-        </code>
-        , download Whisper/YOLO model weights on first run, or explicitly opt into a custom LLM
-        endpoint via{' '}
+        </code>{' '}
+        or{' '}
+        <code
+          translate="no"
+          className="rounded bg-bg-raised px-1.5 py-0.5 font-mono text-xs text-text-primary"
+        >
+          TwitchDownloaderCLI
+        </code>{' '}
+        (chat replay fetch), download Whisper/YOLO weights on first run, or explicitly opt into an
+        external LLM via{' '}
         <code
           translate="no"
           className="rounded bg-bg-raised px-1.5 py-0.5 font-mono text-xs text-text-primary"
         >
           QUIK_CLIP_LLM_BASE_URL
         </code>{' '}
-        (such as local Ollama or your chosen provider).
+        (local Ollama or your chosen provider).
       </>
     )
   },
   {
-    title: 'Self-hosted remote MCP',
+    title: 'Loopback-bound 3-tab dashboard & self-hosted MCP',
     body: (
       <>
-        If you self-host{' '}
+        The auto-launched 3-Tab Localhost Dashboard (
+        <code
+          translate="no"
+          className="rounded bg-bg-raised px-1.5 py-0.5 font-mono text-xs text-text-primary"
+        >
+          127.0.0.1:3000/live
+        </code>{' '}
+        —{' '}
+        <code
+          translate="no"
+          className="rounded bg-bg-raised px-1.5 py-0.5 font-mono text-xs text-text-primary"
+        >
+          #live
+        </code>
+        ,{' '}
+        <code
+          translate="no"
+          className="rounded bg-bg-raised px-1.5 py-0.5 font-mono text-xs text-text-primary"
+        >
+          #studio
+        </code>
+        ,{' '}
+        <code
+          translate="no"
+          className="rounded bg-bg-raised px-1.5 py-0.5 font-mono text-xs text-text-primary"
+        >
+          #settings
+        </code>
+        ; opt-out via{' '}
+        <code
+          translate="no"
+          className="rounded bg-bg-raised px-1.5 py-0.5 font-mono text-xs text-text-primary"
+        >
+          --no-ui
+        </code>{' '}
+        /{' '}
+        <code
+          translate="no"
+          className="rounded bg-bg-raised px-1.5 py-0.5 font-mono text-xs text-text-primary"
+        >
+          --ui-port 0
+        </code>
+        ) binds strictly to loopback with same-origin CSRF checks, directory containment, and local{' '}
+        <code
+          translate="no"
+          className="rounded bg-bg-raised px-1.5 py-0.5 font-mono text-xs text-text-primary"
+        >
+          config.json
+        </code>{' '}
+        editing. If you self-host{' '}
         <code
           translate="no"
           className="rounded bg-bg-raised px-1.5 py-0.5 font-mono text-xs text-text-primary"
         >
           quik-clip-mcp
         </code>{' '}
-        over HTTP/SSE, Bearer keys and rendered media remain solely on your own infrastructure.
+        over HTTP/SSE, Bearer keys and rendered media stay solely on your own infrastructure.
       </>
     )
   }
@@ -185,7 +262,7 @@ export function PrivacyAndLicenseSection() {
                       Local-first privacy policy
                     </h3>
                     <p className="text-xs text-text-muted">
-                      CLI, Local Studio UI, OBS watcher, MCP server, and website
+                      CLI, Live Production Dashboard, Local Studio UI, OBS watcher, MCP server, and website
                     </p>
                   </div>
                 </div>

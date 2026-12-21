@@ -79,6 +79,42 @@ export interface McpToolSpec {
 
 export type StudioSurfaceId = 'studio-ui' | 'obs-watch';
 
+export type DashboardTabId = 'live' | 'studio' | 'settings';
+
+export type DashboardTone = 'verified' | 'accent' | 'stream';
+
+export interface DashboardTabSpec {
+  id: DashboardTabId;
+  hash: `#${DashboardTabId}`;
+  url: string;
+  step: string;
+  label: string;
+  shortTag: string;
+  statusPill: string;
+  tone: DashboardTone;
+  imageSrc: string;
+  imageAlt: string;
+  headline: string;
+  summary: string;
+  callouts: string[];
+  telemetry: Array<{ label: string; value: string }>;
+}
+
+export interface PipelineCaptureSpec {
+  id: 'reframing' | 'rendering' | 'completed';
+  step: string;
+  shortTitle: string;
+  progressLabel: string;
+  stagePill: string;
+  tone: DashboardTone;
+  imageSrc: string;
+  imageAlt: string;
+  elapsed: string;
+  clips: string;
+  virality: string;
+  summary: string;
+}
+
 export interface StudioCapabilitySpec {
   label: string;
   detail: string;
@@ -135,7 +171,7 @@ export interface WorkflowPlatformSpec {
   signals: WorkflowSignalSpec[];
 }
 
-export const PACKAGE_VERSION = '3.3.0';
+export const PACKAGE_VERSION = '3.4.0';
 export const GITHUB_URL = 'https://github.com/kyrdevv/QuiK-Clip';
 export const SHOWCASE_CDN = 'https://github.com/kyrdevv/QuiK-Clip/releases/download/showcase-clips';
 export const HERO_DEFAULT_MODE: ReframeModeId = 'track';
@@ -361,7 +397,7 @@ export const SPEC_METRICS: SpecMetric[] = [
   {
     label: 'Agent interface',
     value: '12 MCP tools',
-    note: 'stdio, Streamable HTTP, SSE · Studio UI + OBS Watch'
+    note: 'stdio, Streamable HTTP, SSE · 3-Tab /live Dashboard + OBS'
   }
 ];
 
@@ -379,36 +415,36 @@ export const RUNTIME_STACK: string[] = [
 export const STUDIO_SURFACES: StudioSurfaceSpec[] = [
   {
     id: 'studio-ui',
-    title: 'Local Studio Web UI',
-    badge: 'Offline NLE',
+    title: 'Unified 3-Tab Localhost Dashboard',
+    badge: '#live · #studio · #settings',
     command: 'quik-clip ui',
-    target: 'http://127.0.0.1:8765',
-    headline: 'Dark offline NLE workbench on localhost with live visual framing control',
+    target: 'http://127.0.0.1:3000/live',
+    headline: 'Live Production, Studio NLE, and 16-component System Status in one local SPA',
     summary:
-      'Launch an offline browser studio at 127.0.0.1:8765 with URL or local file ingest, interactive facecam box selection, safe-zone overlays, gold Top-5 Virality cards, and per-clip re-renders without touching the CLI.',
+      'Auto-launches with MCP or runs directly via quik-clip ui — switch seamlessly between #live telemetry with live MCP Agent status, #studio framing and re-render controls, and #settings with a 16-component health matrix and live-reloading config.json editor.',
     highlights: [
-      'Drag-to-select facecam box',
-      'Safe-Zone overlay toggle',
-      'Gold Top-5 Virality cards',
-      'Per-clip Tweak & Re-Render',
-      'Inline Audio QA'
+      'Live MCP Agent indicator',
+      'Drag-to-select --cam-box',
+      '16-component Status matrix',
+      'Live-reloading config.json',
+      'Per-clip Tweak & Re-Render'
     ],
     capabilities: [
       {
-        label: 'Drag-to-select facecam box',
-        detail: 'Draw exact --cam-box coordinates over a live 16:9 frame preview before rendering.'
+        label: '#live · Real-time SSE & MCP indicator',
+        detail: 'Tracks active agent tool calls, 8-stage pipeline progress, and streaming 9:16 renders live.'
       },
       {
-        label: 'Safe-Zone dead-zone overlay',
-        detail: 'Toggle TikTok, Shorts, Reels, or Universal UI dead zones directly on the 9:16 preview.'
+        label: '#studio · Visual NLE & Safe-Zone HUD',
+        detail: 'Drag-select --cam-box coordinates, toggle platform safe zones, inspect Top-5 cards, and re-render.'
       },
       {
-        label: 'Gold Top-5 Virality cards',
-        detail: 'Inspect 0–100 Virality Score breakdowns (energy, hook, chat, voice bookmark) with Top-5 ranking.'
+        label: '#settings · 16-component System Status',
+        detail: 'Probes GPU NVENC, CUDA Whisper (libcublas.so.12), FFmpeg, yt-dlp, MCP, and storage health.'
       },
       {
-        label: 'Tweak & Re-Render + Audio QA',
-        detail: 'Iterate captions, layout, or trim per clip via /api/rerender and verify LUFS/VAD via /api/inspect-audio.'
+        label: 'Live-reloading config.json & Audio QA',
+        detail: 'Edit censor, campaign, LLM, and render settings live without restarts, plus inline LUFS/VAD QA.'
       }
     ]
   },
@@ -420,11 +456,11 @@ export const STUDIO_SURFACES: StudioSurfaceSpec[] = [
     target: '~/Videos/Replays',
     headline: 'Save a replay hotkey in OBS — get a 9:16 Publish Kit seconds later',
     summary:
-      'Runs a lightweight folder watcher against your OBS Replay Buffer directory and automatically renders every saved replay into a captioned 9:16 vertical clip and full Publish Kit in the background.',
+      'Runs a lightweight folder watcher against your OBS Replay Buffer directory and automatically renders every saved replay into a brand-safe 9:16 vertical clip and full Publish Kit in the background.',
     highlights: [
       'Zero-touch OBS hotkey flow',
       'Auto 9:16 + Publish Kit',
-      'Persistent watcher state',
+      'Campaign & Censor ready',
       'Local GPU auto-encode'
     ],
     capabilities: [
@@ -437,8 +473,8 @@ export const STUDIO_SURFACES: StudioSurfaceSpec[] = [
         detail: 'Outputs .mp4, .cover.jpg, .post.txt, .srt, .fcpxml, .edl, and .kit.zip without manual prompts.'
       },
       {
-        label: 'Safe cache maintenance',
-        detail: 'Tracks processed replays persistently; quik-clip clean prunes stale scratch while preserving watcher state.'
+        label: 'Campaign & censor compatible',
+        detail: 'Applies saved --campaign sponsor watermarks, CTA templates, and --censor audio mute/bleep automatically.'
       },
       {
         label: '100% local hardware encode',
@@ -450,67 +486,67 @@ export const STUDIO_SURFACES: StudioSurfaceSpec[] = [
 
 export const MASTERING_UPGRADES: MasteringUpgradeSpec[] = [
   {
-    id: 'punch-zoom',
-    label: 'Audio-peak punch-in zooms',
-    badge: 'Single-pass sendcmd',
-    flagOrEnv: '--punch-zoom',
-    spec: '1.0x -> 1.14x cosine pulse',
+    id: 'brand-censor',
+    label: 'Profanity & brand-safety censor',
+    badge: 'Brand safety',
+    flagOrEnv: '--censor --censor-audio none|mute|bleep',
+    spec: 'Captions + mute/bleep + hook guard',
     summary:
-      'Smooth single-pass cosine zoom pulses fire automatically on reaction and audio-energy spikes with zero extra encode passes.'
+      'Masks profanity across ASS and SRT captions, optionally mutes or bleeps spoken spans in-pass, and rejects profane top hooks before delivery.'
   },
   {
-    id: 'hdr-tonemap',
-    label: 'HDR10 / HLG to SDR BT.709',
-    badge: 'Auto color master',
-    flagOrEnv: 'auto tonemap',
-    spec: 'BT.2020 -> BT.709 SDR',
+    id: 'campaign-profiles',
+    label: 'Reusable campaign & bounty profiles',
+    badge: 'Sponsor & bounty',
+    flagOrEnv: '--campaign <slug>',
+    spec: 'PNG watermark · CTA · duration bounds',
     summary:
-      'Detects HDR10 and HLG gameplay captures automatically and tonemaps to crisp SDR BT.709 so colors never look washed out on mobile feeds.'
+      'Bundles sponsor PNG watermark overlays, custom CTA and hashtag templates, strict min/max duration bounds, and .post.txt placeholders per campaign.'
   },
   {
-    id: 'safe-zones',
-    label: '9:16 platform safe zones',
-    badge: 'UI dead-zone clamp',
+    id: 'oversample-funnel',
+    label: '2-stage oversample & DMCA gate',
+    badge: 'Smart ranking',
+    flagOrEnv: 'nvidia-cublas-cu12 CUDA Whisper',
+    spec: 'Dead-air · anti-filler · CUDA preload',
+    summary:
+      'Oversamples candidate moments, filters DMCA music and dead air, applies anti-filler dialogue ranking, and auto-preloads CUDA Whisper libraries.'
+  },
+  {
+    id: 'punch-zoom-hdr',
+    label: 'Punch-in zooms & HDR10/HLG tonemap',
+    badge: 'Single-pass master',
+    flagOrEnv: '--punch-zoom · auto BT.709',
+    spec: '1.14x pulse · BT.2020 -> BT.709',
+    summary:
+      'Fires smooth 1.0x -> 1.14x cosine zoom pulses on reaction spikes while tonemapping HDR10 and HLG captures to crisp SDR BT.709 automatically.'
+  },
+  {
+    id: 'safe-zones-credits',
+    label: '9:16 safe zones & streamer credits',
+    badge: 'Platform fit',
     flagOrEnv: '--safe-zone universal|tiktok|shorts|reels',
-    spec: 'Hooks, captions & PiP clamped',
+    spec: 'UI dead-zone clamp · vector badge',
     summary:
-      'Keeps top hooks, kinetic captions, and facecam PiP clear of TikTok, YouTube Shorts, and Instagram Reels buttons and caption bars.'
-  },
-  {
-    id: 'streamer-credits',
-    label: 'Platform-badged streamer credits',
-    badge: 'Auto attribution',
-    flagOrEnv: '--credit-platform auto|youtube|twitch|kick',
-    spec: 'In-clip vector badge + .post.txt',
-    summary:
-      'Auto-detects the source channel and platform from VOD or chat metadata, stamping a clean in-clip badge and matching credit line.'
-  },
-  {
-    id: 'post-copy',
-    label: 'Configurable .post.txt copy',
-    badge: 'Template placeholders',
-    flagOrEnv: 'render.post_description / post_extra_lines',
-    spec: '{hook} · {credit} · {platform} · {handle}',
-    summary:
-      'Renders ordered delivery copy: hook, description, extensible CTA/sponsor lines, streamer & music credits, and capped hashtags.'
+      'Keeps hooks, captions, and facecam PiP clear of TikTok, Shorts, and Reels overlays while stamping platform-badged streamer credits.'
   },
   {
     id: 'parallel-workers',
-    label: 'Parallel clip rendering',
+    label: 'Parallel workers, jump-cuts & SFX',
     badge: 'Batch throughput',
-    flagOrEnv: '--workers 1..4',
-    spec: 'Thread-safe multi-clip encode',
+    flagOrEnv: '--workers 1..4 · --trim-silence · --sfx',
+    spec: 'Multi-clip encode · DMCA-safe SFX',
     summary:
-      'Encodes multiple winning VOD clips concurrently alongside optional --trim-silence jump-cuts and procedural DMCA-safe --sfx stingers.'
+      'Encodes winning VOD clips concurrently alongside optional silence jump-cuts and procedural DMCA-safe audio stingers.'
   },
   {
     id: 'llm-assist',
-    label: 'Optional LLM story arcs & proofread',
+    label: 'LLM hook, story-setup & caption proofread',
     badge: 'Local Ollama or API',
     flagOrEnv: 'QUIK_CLIP_LLM_BASE_URL',
-    spec: 'Story arcs + --proofread-captions',
+    spec: 'Curiosity hooks · {setup} · proofread',
     summary:
-      'Connect local Ollama, OpenAI, DeepSeek, or Gemini to select complete funny/clutch arcs, craft hooks, and proofread low-confidence Whisper words.'
+      'Connect local Ollama or any OpenAI-compatible API to generate curiosity-gap hooks, inject {setup} story context, select complete arcs, and proofread low-confidence Whisper words.'
   }
 ];
 
@@ -519,29 +555,29 @@ export const PIPELINE_STAGES: PipelineStageSpec[] = [
     step: '01',
     title: 'Ingest & signal fusion',
     detail:
-      'Probes local OBS captures or stream URLs, extracts 16 kHz audio, live chat, YouTube heatmaps, and PySceneDetect cuts, and writes pipeline_stamp.json so reruns skip completed stages.',
-    artifacts: ['16 kHz WAV', 'chat / heatmap', 'pipeline_stamp.json']
+      'Probes local OBS captures or stream URLs, auto-activates the zero-download chat-burst fast-path on Twitch VODs (>= 30 min) and YouTube heatmaps, preloads CUDA Whisper (nvidia-cublas-cu12), and caches stage stamps.',
+    artifacts: ['16 kHz WAV', 'CUDA Whisper', 'pipeline_stamp.json']
   },
   {
     step: '02',
-    title: 'Virality scoring & arc selection',
+    title: '2-stage funnel & LLM hook pass',
     detail:
-      'Scores sliding windows (0.65 mean + 0.35 peak) across RMS dBFS, Silero VAD, emote-weighted chat spikes, Whisper ASR, "Clip It!" voice bookmarks, and optional LLM story arcs — ranking unlimited viral clips (0–100) with Top 5 highlighted.',
-    artifacts: ['0–100 Virality Score', 'Top-5 highlights', 'sentence snap']
+      'Oversamples peaks across RMS dBFS, Silero VAD, and emote spikes, drops DMCA/dead-air windows, applies anti-filler dialogue ranking, and runs optional local Ollama/OpenAI curiosity hook and {setup} story passes.',
+    artifacts: ['2-stage funnel', 'DMCA/dead-air gate', 'LLM hooks + {setup}']
   },
   {
     step: '03',
     title: 'Vertical reframing & camera',
     detail:
-      'Applies stationary corner-cam gating for Smart Split (35/65) with automatic Cinema blur fallback, plus optional dual-bezel PiP, 60 Hz YOLOv11-ByteTrack PCHIP tracking, platform safe-zone clamping, and 1.0x -> 1.14x punch-in zooms.',
+      'Applies stationary corner-cam gating for Smart Split (35/65) with automatic Cinema blur fallback, plus optional dual-bezel PiP, 60 Hz YOLOv11-ByteTrack PCHIP tracking, safe-zone clamping, and 1.14x punch-zooms.',
     artifacts: ['split (default)', 'blur (fallback)', 'pip', 'track', 'dynamic (exp)']
   },
   {
     step: '04',
-    title: 'Single-pass master & Publish Kit',
+    title: 'Brand-safe master & Publish Kit',
     detail:
-      'Burns kinetic word-synced ASS captions (5 presets), tonemaps HDR10/HLG to SDR BT.709, masters audio to -14 LUFS with sidechain-ducked BG presets, renders across --workers 1..4, and bundles the full NLE Publish Kit.',
-    artifacts: ['.mp4', '.srt', '.cover.jpg', '.post.txt', '.edl', '.fcpxml', '.kit.zip']
+      'Burns kinetic ASS captions with optional --censor mute/bleep, overlays --campaign sponsor PNGs and CTA templates, tonemaps HDR10/HLG to BT.709, masters to -14 LUFS across --workers 1..4, and bundles the Publish Kit.',
+    artifacts: ['--censor', '--campaign', '.mp4', '.post.txt', '.fcpxml', '.kit.zip']
   }
 ];
 
@@ -549,24 +585,29 @@ export const QUICKSTART_TABS: QuickstartTab[] = [
   {
     id: 'uvx',
     label: 'uvx / PyPI',
-    hint: 'Zero-clone MCP & CLI package',
-    code: `# Run the FastMCP server directly over stdio
+    hint: 'Auto-launches /live UI + CLI',
+    code: `# Run FastMCP over stdio — auto-launches Live UI at http://127.0.0.1:3000/live
 uvx quik-clip-mcp
 
-# Or install CLI, Studio UI, OBS watcher, and MCP globally
+# Opt out of the auto-launched dashboard in headless environments
+uvx quik-clip-mcp --no-ui
+
+# Or install CLI, Live Dashboard, Studio UI, OBS watcher, and MCP globally
 uv tool install quik-clip-mcp
-quik-clip --version
 quik-clip check --json`
   },
   {
     id: 'studio',
-    label: 'Studio & Watch',
-    hint: 'Local Web UI + OBS Replay Buffer',
-    code: `# Launch the offline dark NLE Studio at http://127.0.0.1:8765
+    label: '3-Tab UI & Watch',
+    hint: '#live · #studio · #settings + OBS',
+    code: `# Unified 3-Tab Dashboard auto-starts with MCP (#live, #studio, #settings)
+uvx quik-clip-mcp  # -> http://127.0.0.1:3000/live (opt-out: --no-ui)
+
+# Launch localhost Studio, 16-component System Status & live config.json editor
 quik-clip ui
 
-# Watch OBS Replay Buffer saves and auto-render 9:16 Publish Kits
-quik-clip watch ~/Videos/Replays --mode split --export-kits`
+# Watch OBS Replay Buffer saves and auto-render brand-safe 9:16 Publish Kits
+quik-clip watch ~/Videos/Replays --mode split --censor --export-kits`
   },
   {
     id: 'claude',
@@ -575,8 +616,8 @@ quik-clip watch ~/Videos/Replays --mode split --export-kits`
     code: `# Register QuiK-Clip MCP in Claude Code
 claude mcp add quik-clip -- uvx quik-clip-mcp
 
-# Or install directly from GitHub Release v3.3.0
-claude mcp add quik-clip -- uvx --from git+https://github.com/kyrdevv/QuiK-Clip@v3.3.0 quik-clip-mcp`
+# Or install directly from GitHub Release v3.4.0
+claude mcp add quik-clip -- uvx --from git+https://github.com/kyrdevv/QuiK-Clip@v3.4.0 quik-clip-mcp`
   },
   {
     id: 'cursor',
@@ -595,14 +636,16 @@ claude mcp add quik-clip -- uvx --from git+https://github.com/kyrdevv/QuiK-Clip@
   {
     id: 'cli',
     label: 'CLI & Publish Kits',
-    hint: 'Local render + EDL + ZIP kit',
-    code: `# Preview highlight timestamps without rendering
+    hint: 'Censor + Campaigns + ZIP kit',
+    code: `# Preview highlight timestamps (2-stage oversample + DMCA/dead-air gate)
 quik-clip detect /abs/path/stream.mp4 --top 5 --json
 
-# Render 9:16 clips with safe-zones, punch-zoom, parallel workers, and Publish Kits
+# Render brand-safe 9:16 clips with campaign watermark, censor bleep & Publish Kits
 quik-clip run /abs/path/stream.mp4 \\
   --mode split \\
   --caption-style hormozi \\
+  --censor --censor-audio bleep \\
+  --campaign sponsor-bounty \\
   --safe-zone universal \\
   --workers 2 \\
   --export-kits --json`
@@ -624,12 +667,12 @@ quik-clip mcp \\
 
 export const MCP_TOOLS: McpToolSpec[] = [
   { name: 'get_version', access: 'Read', summary: 'Package version, install mode, and data/cache paths' },
-  { name: 'check_health', access: 'Read', summary: 'GPU/HW encoders, FFmpeg, yt-dlp, Whisper, and YOLO model cache check' },
+  { name: 'check_health', access: 'Read', summary: 'GPU/HW encoders, FFmpeg, yt-dlp, Whisper/YOLO cache check, and auto-launched dashboard_url' },
   { name: 'get_config', access: 'Read', summary: '9-section config JSON with API keys redacted' },
   { name: 'list_styles', access: 'Read', summary: 'All 4 vertical layout modes, 5 caption presets, and 6 DMCA-safe audio presets' },
   { name: 'list_recordings', access: 'Read', summary: 'Scan local OBS capture folder newest-first (stdio only)' },
   { name: 'detect_highlights', access: 'Read', summary: 'Rank [start, end] clip windows with 0–100 Virality Score without rendering' },
-  { name: 'submit_clip_job', access: 'Write', summary: 'Enqueue async SQLite WAL render job with progress & cancellation' },
+  { name: 'submit_clip_job', access: 'Write', summary: 'Enqueue async shared SQLite WAL render job; returns live dashboard_url, progress & cancellation' },
   { name: 'get_job_status', access: 'Read', summary: 'Poll stage, progress, ETA, poll_after_sec, and Publish Kits' },
   { name: 'cancel_job', access: 'Write', summary: 'Terminate active FFmpeg/yt-dlp procs and keep finished clips' },
   { name: 'list_jobs', access: 'Read', summary: 'List recent jobs (scoped to caller on remote HTTP)' },
@@ -642,9 +685,9 @@ export const WORKFLOW_PLATFORMS: WorkflowPlatformSpec[] = [
     id: 'twitch',
     label: 'Twitch VOD',
     badge: 'Recommended',
-    headline: 'Emote-weighted chat replay with zero upfront full-VOD downloads',
+    headline: 'Auto chat-burst fast-path on long Twitch VODs (>= 30 min) with zero full-VOD download',
     summary:
-      'Give your AI agent or CLI a Twitch VOD URL. QuiK-Clip fetches the complete .chat.json replay via TwitchDownloaderCLI, scores emote spikes (2.5–3x) with bot filtering, and downloads only the winning 1080p60 slices.',
+      'Give your AI agent or CLI a Twitch VOD URL. Long VODs (>= 30 min) automatically activate the zero-download chat-burst fast-path via TwitchDownloaderCLI (no manual flag needed), scoring emote spikes (2.5–3x) and slicing only the winning 1080p60 windows while streaming live to 127.0.0.1:3000/live.',
     agentPrompt:
       'Scan https://www.twitch.tv/videos/2345678901 for Top 5 viral highlights, then render in Smart Split with hormozi captions and Publish Kits.',
     cliCommand:
@@ -655,8 +698,8 @@ export const WORKFLOW_PLATFORMS: WorkflowPlatformSpec[] = [
         title: 'Send Twitch VOD URL',
         toolCall: 'check_health() -> detect_highlights(source)',
         detail:
-          'Checks local HW encoders, pulls lightweight 16 kHz audio, and invokes TwitchDownloaderCLI for the full timestamped .chat.json replay.',
-        artifacts: ['16 kHz WAV', '.chat.json', 'no full video DL']
+          'Checks local HW encoders and returns dashboard_url (127.0.0.1:3000/live). On Twitch VODs >= 30 min, automatically skips full video download and fetches .chat.json via TwitchDownloaderCLI.',
+        artifacts: ['auto >=30m fast-path', '.chat.json', 'dashboard_url']
       },
       {
         step: '02',
@@ -668,11 +711,11 @@ export const WORKFLOW_PLATFORMS: WorkflowPlatformSpec[] = [
       },
       {
         step: '03',
-        title: 'Render winners & verify QA',
+        title: 'Render winners & watch live',
         toolCall: 'submit_clip_job() -> get_job_status() -> inspect_audio()',
         detail:
-          'Slices only winning windows via yt-dlp --download-sections, renders Smart Split 9:16 Publish Kits, and runs optional inline Audio QA.',
-        artifacts: ['--download-sections', '9:16 Publish Kits', 'Audio QA']
+          'Slices only winning windows via yt-dlp --download-sections, streams live clip progress over SSE at 127.0.0.1:3000/live, renders Smart Split 9:16 Publish Kits, and runs optional inline Audio QA.',
+        artifacts: ['--download-sections', '127.0.0.1:3000/live', '9:16 Publish Kits']
       }
     ],
     signals: [
@@ -769,3 +812,141 @@ export const WORKFLOW_PLATFORMS: WorkflowPlatformSpec[] = [
     ]
   }
 ];
+
+export const DASHBOARD_TABS: readonly DashboardTabSpec[] = [
+  {
+    id: 'live',
+    hash: '#live',
+    url: 'http://127.0.0.1:3000/live#live',
+    step: '01',
+    label: 'Live Production',
+    shortTag: 'SSE + MCP',
+    statusPill: 'MCP READY / SSE LIVE',
+    tone: 'verified',
+    imageSrc: './showcase/dashboard-live.png',
+    imageAlt:
+      'QuiK-Clip Unified Dashboard Live Production tab (#live) showing MCP Autopilot banner at 1.4 ms latency, 4 KPI telemetry cards, 8-stage emerald pipeline tracker, SSE job queue, and 9:16 produced clip feed with Virality scores.',
+    headline: 'Real-time MCP autopilot, 8-stage telemetry, and streaming 9:16 clip feed',
+    summary:
+      'Auto-launches when an AI agent connects via MCP. Monitor live FastMCP tool calls, 4 KPI counters, an 8-stage pipeline tracker (Queued to Completed), SSE job history, and produced 9:16 vertical clips with Virality scores as they render.',
+    callouts: [
+      'MCP Autopilot Banner (1.4 ms)',
+      '4 Live KPI Cards',
+      '8-Stage Pipeline Tracker',
+      'SSE Job Queue & History',
+      '9:16 Clip Feed + Virality'
+    ],
+    telemetry: [
+      { label: 'Transport', value: 'streamable-http (1.4 ms)' },
+      { label: 'Exports', value: '16 clips, Avg 73.4/100' },
+      { label: 'Pipeline', value: '8/8 stages SSE Live' }
+    ]
+  },
+  {
+    id: 'studio',
+    hash: '#studio',
+    url: 'http://127.0.0.1:3000/live#studio',
+    step: '02',
+    label: 'Studio Workbench',
+    shortTag: 'NLE Canvas',
+    statusPill: '16:9 CALIBRATION / 9:16 HUD',
+    tone: 'accent',
+    imageSrc: './showcase/dashboard-studio.png',
+    imageAlt:
+      'QuiK-Clip Unified Dashboard Studio Workbench tab (#studio) showing the 16:9 drag-to-calibrate Facecam Box and Logo Protect canvas over GTA gameplay alongside the 9:16 Universal Safe-Zone preview monitor and Rendered Clips deck with Audio QA and Tweak buttons.',
+    headline: 'Drag-to-calibrate 16:9 facecam canvas, 9:16 Safe-Zone monitor, and per-clip Tweak',
+    summary:
+      'Browse local OBS recordings or paste any VOD URL, draw exact Facecam Box and Logo Protect boxes directly on a 1920x1080 frame, toggle Universal/TikTok/Reels/Shorts safe-zone HUDs, inspect Audio QA, and export .MP4, .SRT, .cover.jpg, or .kit.zip.',
+    callouts: [
+      'Drag Facecam & Logo Protect',
+      'Local OBS & VOD Browser',
+      '9:16 Universal Safe-Zone HUD',
+      'Inline Audio QA & Tweak',
+      'Direct .MP4 / .SRT / .kit.zip'
+    ],
+    telemetry: [
+      { label: 'Canvas', value: '1920x1080 Auto-Detect' },
+      { label: 'Safe Zones', value: 'Universal / TikTok / Reels / Shorts' },
+      { label: 'Deck Actions', value: 'Preview, Audio QA, Tweak' }
+    ]
+  },
+  {
+    id: 'settings',
+    hash: '#settings',
+    url: 'http://127.0.0.1:3000/live#settings',
+    step: '03',
+    label: 'Settings & Status',
+    shortTag: '16 Probes',
+    statusPill: '16-PROBE MATRIX / CONFIG',
+    tone: 'stream',
+    imageSrc: './showcase/dashboard-settings.png',
+    imageAlt:
+      'QuiK-Clip Unified Dashboard Settings and Status tab (#settings) showing the FastAPI and MCP live probe at 1.8 ms latency and the 16-component system health matrix covering GTX 1660 SUPER CUDA, h264_nvenc, Faster-Whisper ASR, FFmpeg, yt-dlp, YOLO models, and writable studio config.',
+    headline: '16-component GPU & MCP health matrix plus live-reloading config.json editor',
+    summary:
+      'Verify every local dependency in one screen — FastAPI/MCP /health latency (1.8 ms), NVIDIA GTX 1660 SUPER CUDA, h264_nvenc, Faster-Whisper large-v3-turbo, FFmpeg, yt-dlp, YOLO weights, and writable storage — then tweak config.json live with zero restarts.',
+    callouts: [
+      'FastAPI / MCP /health (1.8 ms)',
+      'GTX 1660 SUPER + h264_nvenc',
+      'CUDA Whisper large-v3-turbo',
+      '16-Component Health Matrix',
+      'Live-Reloading config.json'
+    ],
+    telemetry: [
+      { label: 'GPU & Encode', value: 'GTX 1660 SUPER (h264_nvenc)' },
+      { label: 'ASR Engine', value: 'CUDA large-v3-turbo (int8_float16)' },
+      { label: 'MCP Probe', value: '/health REACHABLE (1.8 ms)' }
+    ]
+  }
+] as const;
+
+export const LIVE_PIPELINE_CAPTURES: readonly PipelineCaptureSpec[] = [
+  {
+    id: 'reframing',
+    step: '01',
+    shortTitle: 'MCP Ingest & Reframing',
+    progressLabel: '45%',
+    stagePill: 'Stage 5/8 — Reframing',
+    tone: 'stream',
+    imageSrc: './showcase/live-reframing.png',
+    imageAlt:
+      'QuiK-Clip Live Production Dashboard at 45% progress during Stage 5 Reframing on Twitch VOD 2913223522 after 26 seconds elapsed, showing MCP Agent active and GTX 1660 SUPER NVENC detected.',
+    elapsed: '00:26',
+    clips: '0/4 clips',
+    virality: 'Scoring live',
+    summary:
+      'AI agent calls submit_clip_job on a 3h 51m Twitch VOD (#2913223522); long-VOD chat fast-path skips full multi-GB download and hits YOLOv11 Reframing in 26s.'
+  },
+  {
+    id: 'rendering',
+    step: '02',
+    shortTitle: 'Live NVENC Rendering & Monitor',
+    progressLabel: '73%',
+    stagePill: 'Stage 6/8 — Rendering',
+    tone: 'accent',
+    imageSrc: './showcase/live-rendering.png',
+    imageAlt:
+      'QuiK-Clip Live Production Dashboard at 73% progress during Stage 6 Rendering with 2 of 4 clips streamed live, 84.0 average Virality Score, and the 9:16 Broadcast Monitor showing the Universal Safe-Zone HUD.',
+    elapsed: '09:51',
+    clips: '2/4 clips',
+    virality: 'Avg 84.0/100',
+    summary:
+      'Completed 9:16 clips stream in live over SSE (/api/events) while remaining clips render on GTX 1660 SUPER NVENC — inspect the 9:16 Broadcast Monitor and Universal Safe-Zone HUD mid-run.'
+  },
+  {
+    id: 'completed',
+    step: '03',
+    shortTitle: '100% Packaged & Ready to Post',
+    progressLabel: '4/4',
+    stagePill: 'Stage 8/8 — Completed',
+    tone: 'verified',
+    imageSrc: './showcase/live-completed.png',
+    imageAlt:
+      'QuiK-Clip Live Production Dashboard at 100% completion after 11 minutes 55 seconds with all 8 pipeline stages emerald, 4 of 4 clips exported, and 81.5 average Virality Score.',
+    elapsed: '11:55',
+    clips: '4/4 clips',
+    virality: 'Avg 81.5/100',
+    summary:
+      'All 8 pipeline stages turn emerald (Queued -> Completed), avg Virality 81.5/100, with local .mp4, .srt, .fcpxml, .edl, and .kit.zip downloads ready.'
+  }
+] as const;

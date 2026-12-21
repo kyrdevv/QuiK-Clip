@@ -1,18 +1,26 @@
 import { useEffect, useRef, useState } from 'react';
 import {
-  AudioLines,
   Check,
   Copy,
-  Crop,
   FolderSync,
   Layers,
+  Maximize2,
   MonitorPlay,
   ShieldCheck,
-  SlidersHorizontal,
-  Sparkles,
-  Terminal
+  Sliders,
+  Terminal,
+  X
 } from 'lucide-react';
-import { ShinyText, SpotlightCard } from '@/components/reactbits';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import {
+  AnimatedContent,
+  BlurText,
+  DecryptedText,
+  GlareHover,
+  ShinyText,
+  SpotlightCard,
+  TiltedCard
+} from '@/components/reactbits';
 import {
   MASTERING_UPGRADES,
   STUDIO_SURFACES,
@@ -29,102 +37,175 @@ const UPGRADE_SPOTLIGHTS = [
   'rgba(145, 70, 255, 0.14)'
 ] as const;
 
+interface StudioRealPreviewItem {
+  id: 'studio' | 'settings';
+  hash: '#studio' | '#settings';
+  label: string;
+  badge: string;
+  src: string;
+  alt: string;
+  caption: string;
+  glint: string;
+}
+
+const STUDIO_REAL_PREVIEWS: readonly StudioRealPreviewItem[] = [
+  {
+    id: 'studio',
+    hash: '#studio',
+    label: 'Studio Workbench',
+    badge: '16:9 Canvas + 9:16 HUD',
+    src: './showcase/dashboard-studio.png',
+    alt: 'Real capture of QuiK-Clip Studio Workbench (#studio) showing drag-to-calibrate Facecam Box and Logo Protect over 16:9 gameplay alongside the 9:16 Universal Safe-Zone monitor and Audio QA deck.',
+    caption: 'Draw Facecam & Logo Protect boxes on 16:9 frames, preview 9:16 safe zones, and tweak clips.',
+    glint: 'rgba(255, 0, 51, 0.12)'
+  },
+  {
+    id: 'settings',
+    hash: '#settings',
+    label: 'Settings & Status',
+    badge: '16-Probe Matrix + Config',
+    src: './showcase/dashboard-settings.png',
+    alt: 'Real capture of QuiK-Clip Settings and Status (#settings) showing FastAPI/MCP latency at 1.8 ms, GTX 1660 SUPER NVENC, CUDA Faster-Whisper, and 16-component health checks.',
+    caption: 'Inspect GTX 1660 SUPER NVENC, CUDA Whisper, FastAPI/MCP /health latency, and live config.json.',
+    glint: 'rgba(145, 70, 255, 0.14)'
+  }
+] as const;
+
 function formatUpgradeSpec(spec: string): string {
   return spec.replace(/\s*·\s*/g, ', ');
 }
 
-function StudioWorkbenchSchematic() {
+function StudioRealPreviewDeck({
+  onInspect
+}: {
+  onInspect: (item: StudioRealPreviewItem) => void;
+}) {
+  const [selectedId, setSelectedId] = useState<'studio' | 'settings'>('studio');
+  const activeItem =
+    STUDIO_REAL_PREVIEWS.find(item => item.id === selectedId) ?? STUDIO_REAL_PREVIEWS[0];
+
   return (
     <div
-      aria-label="Local Studio Web UI workbench layout overview"
-      className="mt-5 rounded-xl bg-bg-base p-4"
+      aria-label="Real Studio Workbench and Settings dashboard previews"
+      className="mt-5 rounded-xl bg-bg-base p-3.5"
     >
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border-hairline pb-3">
+      {/* Top localhost bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 pb-3">
         <span className="inline-flex items-center gap-1.5 font-mono text-xs text-text-secondary">
-          <MonitorPlay className="h-3.5 w-3.5 shrink-0 text-accent-text" strokeWidth={1.6} aria-hidden="true" />
-          <span translate="no">127.0.0.1:8765</span>
+          <MonitorPlay
+            className="h-3.5 w-3.5 shrink-0 text-accent-text"
+            strokeWidth={1.6}
+            aria-hidden="true"
+          />
+          <DecryptedText
+            text={`127.0.0.1:3000/live${activeItem.hash}`}
+            animateOn="change"
+            speed={20}
+            className="text-text-secondary"
+            encryptedClassName="text-text-muted"
+          />
         </span>
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="inline-flex items-center gap-1 rounded-md bg-gold-soft px-2 py-0.5 font-mono tabular text-xs font-medium text-gold">
-            <Sparkles className="h-3 w-3 shrink-0" strokeWidth={1.75} aria-hidden="true" />
-            <span>Top-5 #1 96/100</span>
-          </span>
-          <span className="inline-flex items-center gap-1 rounded-md bg-bg-raised px-2 py-0.5 font-mono text-xs text-text-secondary">
-            <ShieldCheck className="h-3 w-3 shrink-0 text-verified-text" strokeWidth={1.75} aria-hidden="true" />
-            <span>Safe-Zone On</span>
-          </span>
-        </div>
+
+        <button
+          type="button"
+          onClick={() => onInspect(activeItem)}
+          className="inline-flex min-h-[34px] cursor-pointer touch-manipulation items-center gap-1.5 rounded-md bg-bg-raised px-2.5 font-mono text-xs font-medium text-text-primary transition-colors duration-150 hover:bg-bg-elevated focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-primary"
+        >
+          <Maximize2 className="h-3 w-3 shrink-0 text-text-secondary" strokeWidth={1.75} aria-hidden="true" />
+          <span>Full 1440×900</span>
+        </button>
       </div>
 
-      {/* Dual-pane NLE canvas: 16:9 facecam selector + 9:16 safe-zone preview */}
-      <div className="mt-3.5 grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,1.3fr)_minmax(0,0.7fr)]">
-        {/* 16:9 Source frame with drag-to-select facecam handle */}
-        <div className="flex min-w-0 flex-col justify-between rounded-lg bg-bg-surface p-3">
-          <div className="flex items-center justify-between gap-2 text-xs">
-            <span className="inline-flex items-center gap-1.5 font-medium text-text-primary">
-              <Crop className="h-3.5 w-3.5 shrink-0 text-accent-text" strokeWidth={1.6} aria-hidden="true" />
-              <span>16:9 Facecam crop</span>
+      {/* Primary tilted real dashboard capture */}
+      <TiltedCard
+        rotateAmplitude={4.5}
+        scaleOnHover={1.012}
+        glintColor={activeItem.glint}
+        className="rounded-lg"
+      >
+        <GlareHover
+          borderRadius="8px"
+          glareColor="#F5F4F8"
+          glareOpacity={0.14}
+          glareSize={26}
+          transitionDuration={500}
+          rimGlint={false}
+          className="border-0 bg-bg-surface"
+        >
+          <button
+            type="button"
+            onClick={() => onInspect(activeItem)}
+            aria-label={`Inspect ${activeItem.label} (${activeItem.hash}) fullscreen`}
+            className="group relative block aspect-[16/10] w-full cursor-zoom-in overflow-hidden rounded-lg bg-bg-surface text-left focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-text-primary"
+          >
+            <img
+              src={activeItem.src}
+              alt={activeItem.alt}
+              width={1440}
+              height={900}
+              loading="lazy"
+              decoding="async"
+              className="block h-full w-full object-cover object-top transition-transform duration-300 ease-out group-hover:scale-[1.015]"
+            />
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between gap-2 bg-gradient-to-t from-bg-base/95 via-bg-base/70 to-transparent px-3 pt-6 pb-2.5 font-mono text-xs"
+            >
+              <span className="inline-flex items-center gap-2 font-medium text-text-primary">
+                <span>{activeItem.hash}</span>
+                <span className="text-text-secondary">{activeItem.label}</span>
+              </span>
+              <span className="text-text-muted">{activeItem.badge}</span>
             </span>
-            <span translate="no" className="font-mono text-xs text-text-muted">
-              --cam-box
-            </span>
-          </div>
+          </button>
+        </GlareHover>
+      </TiltedCard>
 
-          <div className="relative mt-2.5 aspect-video w-full overflow-hidden rounded-md bg-bg-base/90 p-2">
-            {/* Subtle gameplay tracked center column */}
-            <div className="mx-auto flex h-full w-[44%] flex-col items-center justify-start rounded border border-dashed border-border-hover bg-bg-raised/45 px-2 pt-2.5 text-center">
-              <span className="font-mono text-xs text-text-muted">65% Tracked</span>
-            </div>
-
-            {/* Bottom-left draggable facecam selection box with corner handles */}
-            <div className="absolute bottom-2 left-2 flex h-[44%] w-[36%] flex-col justify-between rounded border border-accent-border bg-accent-soft p-1.5">
-              <span className="font-mono text-xs leading-none text-accent-text">Cam 35%</span>
-              <div className="flex justify-between">
-                <span className="h-1.5 w-1.5 rounded-xs bg-accent-text" aria-hidden="true" />
-                <span className="h-1.5 w-1.5 rounded-xs bg-accent-text" aria-hidden="true" />
+      {/* Paired live thumbnail selector showing BOTH #studio and #settings real captures */}
+      <div className="mt-3 grid grid-cols-2 gap-2.5">
+        {STUDIO_REAL_PREVIEWS.map(item => {
+          const isActive = item.id === activeItem.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setSelectedId(item.id)}
+              aria-pressed={isActive}
+              className={`group flex min-w-0 cursor-pointer touch-manipulation items-center gap-2.5 rounded-lg p-2 text-left transition-[background-color,color] duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-primary ${
+                isActive
+                  ? 'bg-bg-elevated text-text-primary'
+                  : 'bg-bg-surface text-text-secondary hover:bg-bg-raised hover:text-text-primary'
+              }`}
+            >
+              <img
+                src={item.src}
+                alt=""
+                aria-hidden="true"
+                width={160}
+                height={100}
+                loading="lazy"
+                decoding="async"
+                className="h-10 w-16 shrink-0 rounded object-cover object-top opacity-90 transition-opacity duration-150 group-hover:opacity-100"
+              />
+              <div className="min-w-0 flex-1">
+                <span className="inline-flex items-center gap-1 font-mono text-xs font-medium">
+                  {item.id === 'studio' ? (
+                    <Sliders className="h-3 w-3 shrink-0 text-accent-text" strokeWidth={1.75} aria-hidden="true" />
+                  ) : (
+                    <ShieldCheck className="h-3 w-3 shrink-0 text-stream-text" strokeWidth={1.75} aria-hidden="true" />
+                  )}
+                  <span translate="no">{item.hash}</span>
+                </span>
+                <p className="truncate text-xs text-text-muted">{item.label}</p>
               </div>
-            </div>
-          </div>
-        </div>
-
-        {/* 9:16 Output preview with safe-zone bands */}
-        <div className="flex min-w-0 flex-col justify-between rounded-lg bg-bg-surface p-3">
-          <div className="flex items-center justify-between gap-2 text-xs">
-            <span className="font-medium text-text-primary">9:16 Master</span>
-            <span className="font-mono tabular text-xs text-gold">#1</span>
-          </div>
-
-          <div className="mt-2.5 flex flex-col gap-1.5 rounded-md bg-bg-base/90 p-2">
-            <div className="rounded border border-accent-border/70 bg-accent-soft/60 px-2 py-2 text-center font-mono text-xs text-text-primary">
-              Facecam 35%
-            </div>
-            <div className="rounded bg-gold-soft px-2 py-1 text-center font-mono text-xs font-medium text-gold">
-              ASS Captions
-            </div>
-            <div className="rounded border border-dashed border-border-hover bg-bg-raised/50 px-2 py-3 text-center font-mono text-xs text-text-secondary">
-              Gameplay 65%
-            </div>
-            <div className="rounded border border-dashed border-verified-border/70 bg-verified-soft/50 px-2 py-1 text-center font-mono text-xs text-verified-text">
-              UI Safe Margin
-            </div>
-          </div>
-        </div>
+            </button>
+          );
+        })}
       </div>
 
-      {/* Bottom studio action strip */}
-      <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-border-hairline pt-3 text-xs">
-        <span className="inline-flex items-center gap-1.5 text-text-secondary">
-          <SlidersHorizontal className="h-3.5 w-3.5 shrink-0 text-text-muted" strokeWidth={1.6} aria-hidden="true" />
-          <span>Tweak &amp; Re-Render</span>
-          <code translate="no" className="font-mono text-text-muted">
-            /api/rerender
-          </code>
-        </span>
-        <span className="inline-flex items-center gap-1.5 font-mono tabular text-verified-text">
-          <AudioLines className="h-3.5 w-3.5 shrink-0" strokeWidth={1.6} aria-hidden="true" />
-          <span>Audio QA -14.0 LUFS</span>
-        </span>
-      </div>
+      <p className="mt-2.5 text-xs leading-relaxed text-text-secondary">
+        {activeItem.caption}
+      </p>
     </div>
   );
 }
@@ -202,7 +283,10 @@ function ObsWatcherSchematic() {
 export function StudioAndObsSection() {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [liveAnnouncement, setLiveAnnouncement] = useState('');
+  const [inspectItem, setInspectItem] = useState<StudioRealPreviewItem | null>(null);
   const timeoutRef = useRef<number | null>(null);
+  const closeRef = useRef<HTMLButtonElement | null>(null);
+  const prefersReducedMotion = useReducedMotion();
 
   useEffect(() => {
     return () => {
@@ -211,6 +295,26 @@ export function StudioAndObsSection() {
       }
     };
   }, []);
+
+  useEffect(() => {
+    if (!inspectItem) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const rafId = window.requestAnimationFrame(() => closeRef.current?.focus());
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setInspectItem(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.removeEventListener('keydown', onKeyDown);
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [inspectItem]);
 
   const copyCommand = async (surface: StudioSurfaceSpec) => {
     try {
@@ -251,7 +355,7 @@ export function StudioAndObsSection() {
           <div className="min-w-0 max-w-2xl">
             <span className="inline-flex items-center rounded-md border border-gold-border bg-gold-soft px-2.5 py-1">
               <ShinyText
-                text="New in v3.3.0"
+                text="New in v3.4.0"
                 color="#F59E0B"
                 shineColor="#FFFBEB"
                 speed={3.2}
@@ -263,120 +367,137 @@ export function StudioAndObsSection() {
               id="studio-section-heading"
               className="font-display mt-3 text-[clamp(1.75rem,3vw,2.5rem)] font-semibold leading-[1.12] tracking-[-0.025em] text-text-primary"
             >
-              Local Studio NLE, OBS Replay Watcher, and v3.3 mastering
+              <BlurText
+                text="Studio Workbench, OBS Watcher, and v3.4 mastering upgrades"
+                delay={36}
+                stepDuration={0.26}
+              />
             </h2>
           </div>
           <p className="max-w-sm text-sm leading-[1.55] text-text-secondary">
-            Work visually in an offline browser studio or fire an OBS replay hotkey and get a
-            broadcast-ready 9:16 Publish Kit seconds later.
+            Calibrate facecams in{' '}
+            <code translate="no" className="font-mono text-xs text-text-primary">
+              #studio
+            </code>
+            , audit 16 local probes in{' '}
+            <code translate="no" className="font-mono text-xs text-text-primary">
+              #settings
+            </code>
+            , or trigger zero-touch 9:16 Publish Kits straight from an OBS replay hotkey.
           </p>
         </div>
 
         {/* Top 2-column Studio Surfaces */}
-        <div className="mt-10 grid grid-cols-1 gap-6 lg:grid-cols-2">
-          {STUDIO_SURFACES.map(surface => {
-            const isStudioUi = surface.id === 'studio-ui';
-            const isCopied = copiedId === surface.id;
+        <AnimatedContent distance={20} duration={0.42} className="mt-10">
+          <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+            {STUDIO_SURFACES.map(surface => {
+              const isStudioUi = surface.id === 'studio-ui';
+              const isCopied = copiedId === surface.id;
 
-            return (
-              <article key={surface.id} className="min-w-0">
-                <SpotlightCard
-                  spotlightColor={
-                    isStudioUi ? 'rgba(255, 0, 51, 0.14)' : 'rgba(145, 70, 255, 0.14)'
-                  }
-                  intensity={1}
-                  borderGlow={0.85}
-                  spotlightSize={320}
-                  className="card-lift flex h-full min-w-0 flex-col justify-between rounded-2xl"
-                >
-                  <div className="min-w-0 p-5 sm:p-6">
-                    {/* Clean top metadata row */}
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span
-                        className={`inline-flex rounded-md border px-2.5 py-0.5 text-xs font-medium ${
-                          isStudioUi
-                            ? 'border-accent-border bg-accent-soft text-accent-text'
-                            : 'border-stream-border bg-stream-soft text-stream-text'
-                        }`}
-                      >
-                        {surface.badge}
-                      </span>
-                      <code translate="no" className="font-mono text-xs text-text-muted">
-                        {surface.target}
-                      </code>
+              return (
+                <article key={surface.id} className="min-w-0">
+                  <SpotlightCard
+                    spotlightColor={
+                      isStudioUi ? 'rgba(255, 0, 51, 0.14)' : 'rgba(145, 70, 255, 0.14)'
+                    }
+                    intensity={1}
+                    borderGlow={0.85}
+                    spotlightSize={320}
+                    className="card-lift flex h-full min-w-0 flex-col justify-between rounded-2xl"
+                  >
+                    <div className="min-w-0 p-5 sm:p-6">
+                      {/* Clean top metadata row */}
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span
+                          className={`inline-flex rounded-md border px-2.5 py-0.5 text-xs font-medium ${
+                            isStudioUi
+                              ? 'border-accent-border bg-accent-soft text-accent-text'
+                              : 'border-stream-border bg-stream-soft text-stream-text'
+                          }`}
+                        >
+                          {surface.badge}
+                        </span>
+                        <code translate="no" className="font-mono text-xs text-text-muted">
+                          {surface.target}
+                        </code>
+                      </div>
+
+                      <h3 className="font-display mt-3 text-xl font-semibold leading-snug tracking-[-0.015em] text-text-primary">
+                        {surface.title}
+                      </h3>
+
+                      <p className="mt-2 text-sm font-medium leading-snug text-text-primary">
+                        {surface.headline}
+                      </p>
+                      <p className="mt-2 text-sm leading-relaxed text-text-secondary">
+                        {surface.summary}
+                      </p>
+
+                      {isStudioUi ? (
+                        <StudioRealPreviewDeck onInspect={setInspectItem} />
+                      ) : (
+                        <ObsWatcherSchematic />
+                      )}
+
+                      <dl className="mt-5 grid grid-cols-1 gap-3 border-t border-border-hairline pt-5 sm:grid-cols-2">
+                        {surface.capabilities.map(cap => (
+                          <div key={cap.label} className="min-w-0">
+                            <dt className="text-xs font-semibold text-text-primary">{cap.label}</dt>
+                            <dd className="mt-1 text-xs leading-relaxed text-text-secondary">
+                              {cap.detail}
+                            </dd>
+                          </div>
+                        ))}
+                      </dl>
                     </div>
 
-                    <h3 className="font-display mt-3 text-xl font-semibold leading-snug tracking-[-0.015em] text-text-primary">
-                      {surface.title}
-                    </h3>
-
-                    <p className="mt-2 text-sm font-medium leading-snug text-text-primary">
-                      {surface.headline}
-                    </p>
-                    <p className="mt-2 text-sm leading-relaxed text-text-secondary">
-                      {surface.summary}
-                    </p>
-
-                    {isStudioUi ? <StudioWorkbenchSchematic /> : <ObsWatcherSchematic />}
-
-                    <dl className="mt-5 grid grid-cols-1 gap-3 border-t border-border-hairline pt-5 sm:grid-cols-2">
-                      {surface.capabilities.map(cap => (
-                        <div key={cap.label} className="min-w-0">
-                          <dt className="text-xs font-semibold text-text-primary">{cap.label}</dt>
-                          <dd className="mt-1 text-xs leading-relaxed text-text-secondary">
-                            {cap.detail}
-                          </dd>
-                        </div>
-                      ))}
-                    </dl>
-                  </div>
-
-                  {/* Clean non-scrolling single-line command footer at 1440px, scrollable on 390px */}
-                  <div className="flex min-w-0 flex-col gap-2.5 border-t border-border-hairline bg-bg-base/60 px-5 py-4 sm:px-6">
-                    <div className="flex min-w-0 items-center justify-between gap-3">
-                      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-text-muted">
-                        <Terminal className="h-3.5 w-3.5 shrink-0" strokeWidth={1.6} aria-hidden="true" />
-                        <span>Launch command</span>
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => copyCommand(surface)}
-                        className="inline-flex min-h-[44px] shrink-0 cursor-pointer touch-manipulation items-center justify-center gap-2 rounded-lg border border-border-hover bg-bg-raised px-3.5 text-xs font-medium text-text-primary transition-[color,background-color,border-color,transform] duration-150 hover:border-border-strong hover:bg-bg-elevated"
+                    {/* Clean command footer */}
+                    <div className="flex min-w-0 flex-col gap-2.5 border-t border-border-hairline bg-bg-base/60 px-5 py-4 sm:px-6">
+                      <div className="flex min-w-0 items-center justify-between gap-3">
+                        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-text-muted">
+                          <Terminal className="h-3.5 w-3.5 shrink-0" strokeWidth={1.6} aria-hidden="true" />
+                          <span>Launch command</span>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => copyCommand(surface)}
+                          className="inline-flex min-h-[44px] shrink-0 cursor-pointer touch-manipulation items-center justify-center gap-2 rounded-lg border border-border-hover bg-bg-raised px-3.5 text-xs font-medium text-text-primary transition-[color,background-color,border-color,transform] duration-150 hover:border-border-strong hover:bg-bg-elevated"
+                        >
+                          {isCopied ? (
+                            <>
+                              <Check className="h-4 w-4 shrink-0 text-verified-text" strokeWidth={1.75} aria-hidden="true" />
+                              <span>Copied</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-4 w-4 shrink-0 text-text-secondary" strokeWidth={1.6} aria-hidden="true" />
+                              <span>Copy command</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                      <pre
+                        translate="no"
+                        className="max-w-full min-w-0 overflow-x-auto rounded-lg bg-bg-surface/85 px-3 py-2.5 font-mono text-xs leading-relaxed text-text-primary"
                       >
-                        {isCopied ? (
-                          <>
-                            <Check className="h-4 w-4 shrink-0 text-verified-text" strokeWidth={1.75} aria-hidden="true" />
-                            <span>Copied</span>
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="h-4 w-4 shrink-0 text-text-secondary" strokeWidth={1.6} aria-hidden="true" />
-                            <span>Copy command</span>
-                          </>
-                        )}
-                      </button>
+                        <code>{surface.command}</code>
+                      </pre>
                     </div>
-                    <pre
-                      translate="no"
-                      className="max-w-full min-w-0 overflow-x-auto rounded-lg bg-bg-surface/85 px-3 py-2.5 font-mono text-xs leading-relaxed text-text-primary"
-                    >
-                      <code>{surface.command}</code>
-                    </pre>
-                  </div>
-                </SpotlightCard>
-              </article>
-            );
-          })}
-        </div>
+                  </SpotlightCard>
+                </article>
+              );
+            })}
+          </div>
+        </AnimatedContent>
 
-        {/* 7-Item v3.3.0 Mastering & Output Upgrades Precision Grid */}
-        <div className="mt-12">
+        {/* 7-Item v3.4.0 Capabilities & Mastering Precision Grid */}
+        <AnimatedContent distance={20} delay={0.08} duration={0.42} className="mt-12">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <h3 className="font-display text-lg font-semibold tracking-[-0.015em] text-text-primary sm:text-xl">
-              v3.3.0 mastering and output upgrades
+              v3.4.0 capabilities and mastering upgrades
             </h3>
             <span className="font-mono tabular text-xs text-text-muted">
-              {MASTERING_UPGRADES.length} single-pass upgrades
+              {MASTERING_UPGRADES.length} production upgrades
             </span>
           </div>
 
@@ -434,8 +555,83 @@ export function StudioAndObsSection() {
               );
             })}
           </div>
-        </div>
+        </AnimatedContent>
       </div>
+
+      {/* Studio Quick-Inspect Lightbox */}
+      <AnimatePresence>
+        {inspectItem && (
+          <motion.div
+            key="studio-inspect-backdrop"
+            initial={prefersReducedMotion ? { opacity: 1 } : { opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: prefersReducedMotion ? 0.01 : 0.18 }}
+            onClick={event => {
+              if (event.target === event.currentTarget) setInspectItem(null);
+            }}
+            className="fixed inset-0 z-[70] flex items-center justify-center bg-bg-base/90 p-3 backdrop-blur-md sm:p-6"
+          >
+            <motion.div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="studio-inspect-title"
+              initial={
+                prefersReducedMotion ? { opacity: 1, scale: 1 } : { opacity: 0, scale: 0.96 }
+              }
+              animate={{ opacity: 1, scale: 1 }}
+              exit={
+                prefersReducedMotion ? { opacity: 0, scale: 1 } : { opacity: 0, scale: 0.96 }
+              }
+              transition={{
+                duration: prefersReducedMotion ? 0.01 : 0.22,
+                ease: [0.16, 1, 0.3, 1]
+              }}
+              className="flex max-h-[94dvh] w-full max-w-[1440px] flex-col overflow-hidden rounded-2xl border border-border-strong bg-bg-surface shadow-[0_32px_96px_-16px_var(--color-shadow-deep)]"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border-hairline bg-bg-raised px-4 py-3 sm:px-5">
+                <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+                  <span translate="no" className="font-mono text-xs text-accent-text">
+                    127.0.0.1:3000/live{inspectItem.hash}
+                  </span>
+                  <h3
+                    id="studio-inspect-title"
+                    className="font-display text-sm font-semibold text-text-primary sm:text-base"
+                  >
+                    {inspectItem.label}
+                  </h3>
+                </div>
+                <button
+                  ref={closeRef}
+                  type="button"
+                  onClick={() => setInspectItem(null)}
+                  aria-label="Close fullscreen preview"
+                  className="inline-flex h-11 min-h-[44px] cursor-pointer touch-manipulation items-center gap-1.5 rounded-lg border border-border-hover bg-bg-surface px-3 text-xs font-medium text-text-primary hover:border-border-strong hover:bg-bg-elevated focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-text-primary"
+                >
+                  <X className="h-4 w-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                  <span>Close</span>
+                  <kbd className="kbd-cap hidden sm:inline-flex">Esc</kbd>
+                </button>
+              </div>
+              <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto bg-bg-base p-2 sm:p-4">
+                <img
+                  src={inspectItem.src}
+                  alt={inspectItem.alt}
+                  width={1440}
+                  height={900}
+                  className="max-h-[76dvh] w-auto max-w-full rounded-lg border border-border-hairline object-contain"
+                />
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border-hairline bg-bg-surface px-4 py-3 sm:px-5">
+                <p className="text-xs leading-relaxed text-text-secondary sm:text-sm">
+                  {inspectItem.caption}
+                </p>
+                <span className="font-mono tabular text-xs text-text-muted">1440×900</span>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </section>
   );
 }

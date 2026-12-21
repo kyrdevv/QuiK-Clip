@@ -1,6 +1,6 @@
 [project]
 name = "quik-clip-mcp"
-version = "3.3.0"
+version = "3.4.0"
 description = "QuiK-Clip — Packaged local-first & remote MCP server and CLI for automated 16:9 to 9:16 stream clipping with YOLOv11 tracking, karaoke captions, Publish Kits, and NVENC"
 readme = "README.md"
 license = "MIT"
@@ -22,6 +22,7 @@ dependencies = [
     "lap>=0.5.14",
     "mcp>=2.3.0",
     "numpy>=2.5.4",
+    "nvidia-cublas-cu12>=12.4; sys_platform == 'linux' and platform_machine == 'x86_64'",
     "opencv-python>=5.0.0.93",
     "scenedetect>=0.7.3",
     "scipy>=1.18.1",

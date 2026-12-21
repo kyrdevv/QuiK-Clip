@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .campaigns import VALID_WATERMARK_POSITIONS
 from .paths import get_data_root, resolve_model_path
 
 DEFAULT_ROOT_DIR = get_data_root()
@@ -60,12 +62,14 @@ class DetectionConfig:
     hook_max_chars: int = 34
     snap_to_sentence: bool = True
     voice_bookmarks_enabled: bool = True
+    strict_duration: bool = False
 
 
 @dataclass(frozen=True)
 class AsrConfig:
     enabled: bool = True
     model: str = "large-v3-turbo"
+    probe_model: str = "auto"
     device: str = "auto"
     compute_type: str = "int8_float16"
     vad_filter: bool = True
@@ -289,6 +293,16 @@ def resolve_bg_music_config(bg: BgMusicConfig) -> BgMusicConfig:
 
 
 @dataclass(frozen=True)
+class WatermarkConfig:
+    path: str = ""
+    position: str = "top-right"
+    scale: float = 0.18
+    opacity: float = 0.85
+    margin_x: int = 36
+    margin_y: int = 120
+
+
+@dataclass(frozen=True)
 class RenderConfig:
     width: int = 1080
     height: int = 1920
@@ -318,6 +332,32 @@ class RenderConfig:
     min_silence_sec: float = 0.7
     sfx_enabled: bool = False
     sfx_preset: str = "subtle"
+    watermark: WatermarkConfig = field(default_factory=WatermarkConfig)
+
+
+_VALID_CENSOR_AUDIO_MODES = ("none", "mute", "bleep")
+
+
+@dataclass(frozen=True)
+class CensorConfig:
+    enabled: bool = False
+    mask_text: bool = True
+    audio_mode: str = "mute"
+    reject_profane_hooks: bool = True
+    extra_words: tuple[str, ...] = ()
+    allowlist: tuple[str, ...] = ()
+    bleep_hz: int = 1000
+    pad_sec: float = 0.03
+
+
+@dataclass(frozen=True)
+class LlmConfig:
+    enabled: bool = True
+    base_url: str = ""
+    model: str = ""
+    timeout_sec: float = 15.0
+    max_tokens: int = 256
+    trim_setup: bool = False
 
 
 @dataclass(frozen=True)
@@ -361,6 +401,8 @@ class Config:
     queue: QueueConfig = field(default_factory=QueueConfig)
     paths: PathsConfig = field(default_factory=PathsConfig)
     server: ServerConfig = field(default_factory=ServerConfig)
+    censor: CensorConfig = field(default_factory=CensorConfig)
+    llm: LlmConfig = field(default_factory=LlmConfig)
     root_dir: Path = field(default_factory=get_data_root)
 
     def resolve_path(self, raw: str | Path) -> Path:
@@ -428,6 +470,7 @@ def _config_from_dict(data: dict[str, Any], root_dir: Path) -> Config:
         hook_max_chars=int(det_d.get("hook_max_chars", 34)),
         snap_to_sentence=bool(det_d.get("snap_to_sentence", True)),
         voice_bookmarks_enabled=bool(det_d.get("voice_bookmarks_enabled", True)),
+        strict_duration=bool(det_d.get("strict_duration", False)),
     )
 
     asr_d = data.get("asr") or {}
@@ -438,9 +481,14 @@ def _config_from_dict(data: dict[str, Any], root_dir: Path) -> Config:
         hotwords = tuple(str(x).strip() for x in raw_hw if str(x).strip())
     else:
         hotwords = AsrConfig.hotwords
+    raw_probe_model = asr_d.get("probe_model")
+    probe_model = str(raw_probe_model).strip() if raw_probe_model is not None else "auto"
+    if not probe_model:
+        probe_model = "auto"
     asr = AsrConfig(
         enabled=bool(asr_d.get("enabled", True)),
         model=str(asr_d.get("model", "large-v3-turbo")),
+        probe_model=probe_model,
         device=str(asr_d.get("device", "auto")),
         compute_type=str(asr_d.get("compute_type", "int8_float16")),
         vad_filter=bool(asr_d.get("vad_filter", True)),
@@ -580,6 +628,61 @@ def _config_from_dict(data: dict[str, Any], root_dir: Path) -> Config:
         post_extra_lines = RenderConfig.post_extra_lines
     max_hashtags = max(1, int(ren_d.get("max_hashtags", 4)))
     render_workers = max(1, min(4, int(ren_d.get("render_workers", 1))))
+    raw_wm = ren_d.get("watermark")
+    if raw_wm is None:
+        wm_d: dict[str, Any] = {}
+    elif isinstance(raw_wm, dict):
+        wm_d = raw_wm
+    else:
+        raise ValueError("Invalid render.watermark: must be an object")
+
+    raw_wm_path = wm_d.get("path", "")
+    if raw_wm_path is None:
+        raw_wm_path = ""
+    if not isinstance(raw_wm_path, str):
+        raise ValueError("Invalid render.watermark.path: must be a string")
+
+    raw_wm_pos = wm_d.get("position", "top-right")
+    if raw_wm_pos is None:
+        raw_wm_pos = "top-right"
+    if not isinstance(raw_wm_pos, str):
+        raise ValueError("Invalid render.watermark.position: must be a string")
+    wm_pos = raw_wm_pos.strip().lower()
+    if wm_pos not in VALID_WATERMARK_POSITIONS:
+        raise ValueError(
+            f"Invalid render.watermark.position {wm_pos!r}. Must be one of {VALID_WATERMARK_POSITIONS}"
+        )
+
+    raw_wm_scale = wm_d.get("scale", 0.18)
+    if isinstance(raw_wm_scale, bool) or not isinstance(raw_wm_scale, (int, float)):
+        raise ValueError("Invalid render.watermark.scale: must be a number between 0.03 and 0.60")
+    wm_scale = float(raw_wm_scale)
+    if not math.isfinite(wm_scale) or not (0.03 <= wm_scale <= 0.60):
+        raise ValueError(f"Invalid render.watermark.scale {wm_scale}: must be finite and between 0.03 and 0.60")
+
+    raw_wm_opacity = wm_d.get("opacity", 0.85)
+    if isinstance(raw_wm_opacity, bool) or not isinstance(raw_wm_opacity, (int, float)):
+        raise ValueError("Invalid render.watermark.opacity: must be a number between 0.0 and 1.0")
+    wm_opacity = float(raw_wm_opacity)
+    if not math.isfinite(wm_opacity) or not (0.0 <= wm_opacity <= 1.0):
+        raise ValueError(f"Invalid render.watermark.opacity {wm_opacity}: must be finite and between 0.0 and 1.0")
+
+    raw_wm_mx = wm_d.get("margin_x", 36)
+    if isinstance(raw_wm_mx, bool) or not isinstance(raw_wm_mx, int) or raw_wm_mx < 0:
+        raise ValueError(f"Invalid render.watermark.margin_x {raw_wm_mx!r}: must be a non-negative integer")
+
+    raw_wm_my = wm_d.get("margin_y", 120)
+    if isinstance(raw_wm_my, bool) or not isinstance(raw_wm_my, int) or raw_wm_my < 0:
+        raise ValueError(f"Invalid render.watermark.margin_y {raw_wm_my!r}: must be a non-negative integer")
+
+    watermark = WatermarkConfig(
+        path=raw_wm_path,
+        position=wm_pos,
+        scale=wm_scale,
+        opacity=wm_opacity,
+        margin_x=raw_wm_mx,
+        margin_y=raw_wm_my,
+    )
     render = RenderConfig(
         width=int(ren_d.get("width", 1080)),
         height=int(ren_d.get("height", 1920)),
@@ -609,6 +712,7 @@ def _config_from_dict(data: dict[str, Any], root_dir: Path) -> Config:
         min_silence_sec=float(ren_d.get("min_silence_sec", 0.7)),
         sfx_enabled=bool(ren_d.get("sfx_enabled", False)),
         sfx_preset=str(ren_d.get("sfx_preset", "subtle")),
+        watermark=watermark,
     )
 
     q_d = data.get("queue") or {}
@@ -663,6 +767,60 @@ def _config_from_dict(data: dict[str, Any], root_dir: Path) -> Config:
         api_keys=api_keys,
     )
 
+    raw_cen = data.get("censor")
+    if raw_cen is None:
+        cen_d: dict[str, Any] = {}
+    elif isinstance(raw_cen, dict):
+        cen_d = raw_cen
+    else:
+        raise ValueError("Invalid censor config: must be an object")
+    raw_censor_audio_mode = cen_d.get("audio_mode", "mute")
+    if raw_censor_audio_mode is None:
+        raw_censor_audio_mode = "mute"
+    if not isinstance(raw_censor_audio_mode, str):
+        raise ValueError("Invalid censor.audio_mode: must be a string")
+    censor_audio_mode = raw_censor_audio_mode.strip().lower()
+    if censor_audio_mode not in _VALID_CENSOR_AUDIO_MODES:
+        raise ValueError(
+            f"Invalid censor.audio_mode '{censor_audio_mode}'. Must be one of {_VALID_CENSOR_AUDIO_MODES}"
+        )
+    raw_extra_words = cen_d.get("extra_words")
+    if isinstance(raw_extra_words, str):
+        censor_extra_words = tuple(w.strip() for w in raw_extra_words.split(",") if w.strip())
+    elif raw_extra_words is not None:
+        censor_extra_words = tuple(str(x).strip() for x in raw_extra_words if str(x).strip())
+    else:
+        censor_extra_words = CensorConfig.extra_words
+    raw_allowlist = cen_d.get("allowlist")
+    if isinstance(raw_allowlist, str):
+        censor_allowlist = tuple(w.strip() for w in raw_allowlist.split(",") if w.strip())
+    elif raw_allowlist is not None:
+        censor_allowlist = tuple(str(x).strip() for x in raw_allowlist if str(x).strip())
+    else:
+        censor_allowlist = CensorConfig.allowlist
+    censor = CensorConfig(
+        enabled=bool(cen_d.get("enabled", False)),
+        mask_text=bool(cen_d.get("mask_text", True)),
+        audio_mode=censor_audio_mode,
+        reject_profane_hooks=bool(cen_d.get("reject_profane_hooks", True)),
+        extra_words=censor_extra_words,
+        allowlist=censor_allowlist,
+        bleep_hz=max(20, int(cen_d.get("bleep_hz", 1000))),
+        pad_sec=max(0.0, float(cen_d.get("pad_sec", 0.03))),
+    )
+
+    llm_d = data.get("llm") or {}
+    if not isinstance(llm_d, dict):
+        raise ValueError("Invalid llm config: must be an object")
+    llm = LlmConfig(
+        enabled=bool(llm_d.get("enabled", True)),
+        base_url=str(llm_d.get("base_url") or "").strip(),
+        model=str(llm_d.get("model") or "").strip(),
+        timeout_sec=max(2.0, min(120.0, float(llm_d.get("timeout_sec", 15.0)))),
+        max_tokens=max(1, int(llm_d.get("max_tokens", 256))),
+        trim_setup=bool(llm_d.get("trim_setup", False)),
+    )
+
     return Config(
         detection=detection,
         asr=asr,
@@ -673,6 +831,8 @@ def _config_from_dict(data: dict[str, Any], root_dir: Path) -> Config:
         queue=queue,
         paths=paths,
         server=server,
+        censor=censor,
+        llm=llm,
         root_dir=root_dir,
     )
 
@@ -710,10 +870,12 @@ def config_to_dict(cfg: Config) -> dict[str, Any]:
             "hook_max_chars": cfg.detection.hook_max_chars,
             "snap_to_sentence": cfg.detection.snap_to_sentence,
             "voice_bookmarks_enabled": cfg.detection.voice_bookmarks_enabled,
+            "strict_duration": cfg.detection.strict_duration,
         },
         "asr": {
             "enabled": cfg.asr.enabled,
             "model": cfg.asr.model,
+            "probe_model": cfg.asr.probe_model,
             "device": cfg.asr.device,
             "compute_type": cfg.asr.compute_type,
             "vad_filter": cfg.asr.vad_filter,
@@ -842,6 +1004,14 @@ def config_to_dict(cfg: Config) -> dict[str, Any]:
             "min_silence_sec": cfg.render.min_silence_sec,
             "sfx_enabled": cfg.render.sfx_enabled,
             "sfx_preset": cfg.render.sfx_preset,
+            "watermark": {
+                "path": cfg.render.watermark.path,
+                "position": cfg.render.watermark.position,
+                "scale": cfg.render.watermark.scale,
+                "opacity": cfg.render.watermark.opacity,
+                "margin_x": cfg.render.watermark.margin_x,
+                "margin_y": cfg.render.watermark.margin_y,
+            },
         },
         "queue": {
             "db_path": cfg.queue.db_path,
@@ -866,6 +1036,24 @@ def config_to_dict(cfg: Config) -> dict[str, Any]:
                 k: {"user_id": str(v.get("user_id", "default"))}
                 for k, v in cfg.server.api_keys.items()
             },
+        },
+        "censor": {
+            "enabled": cfg.censor.enabled,
+            "mask_text": cfg.censor.mask_text,
+            "audio_mode": cfg.censor.audio_mode,
+            "reject_profane_hooks": cfg.censor.reject_profane_hooks,
+            "extra_words": list(cfg.censor.extra_words),
+            "allowlist": list(cfg.censor.allowlist),
+            "bleep_hz": cfg.censor.bleep_hz,
+            "pad_sec": cfg.censor.pad_sec,
+        },
+        "llm": {
+            "enabled": cfg.llm.enabled,
+            "base_url": cfg.llm.base_url,
+            "model": cfg.llm.model,
+            "timeout_sec": cfg.llm.timeout_sec,
+            "max_tokens": cfg.llm.max_tokens,
+            "trim_setup": cfg.llm.trim_setup,
         },
     }
 

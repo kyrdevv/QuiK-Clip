@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import errno
 import hmac
 import json
 import os
@@ -24,10 +25,14 @@ from pydantic import Field
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response
 
+from . import mcp_telemetry
 from .audio_decode import inspect_audio as decode_inspect_audio
+from .campaigns import list_campaigns, load_campaign
+from .censor import VALID_CENSOR_MODES
 from .config import Config, apply_overrides, config_to_dict, load_config
 from .paths import PACKAGE_DIST_NAME, get_cache_root, get_install_mode, get_version
 from .pipeline import (
+    apply_campaign_to_config,
     check_environment,
     is_url,
     validate_source,
@@ -44,6 +49,7 @@ from .render import CAPTION_PRESETS, SAFE_ZONE_PROFILES
 from .signals import find_chat_file
 
 FastMCP = MCPServer
+DEFAULT_UI_PORT = 3000
 _VALID_MODES = {"blur", "track", "split", "greenscreen", "pip", "dual", "dynamic"}
 _VALID_CREDIT_PLATFORMS = {"auto", "youtube", "twitch", "kick", "none"}
 _VALID_TRANSPORTS = ("stdio", "streamable-http", "sse")
@@ -62,6 +68,13 @@ _VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".flv", ".ts", ".m4v"}
 _REMOTE_URL_ERROR = "Remote authenticated callers must provide an http(s) URL"
 _REMOTE_LOCAL_SCAN_ERROR = "list_recordings is disabled for remote authenticated callers"
 _REMOTE_INSPECT_AUDIO_ERROR = "inspect_audio is only available for local files in local mode"
+_REMOTE_WATERMARK_PATH_ERROR = "Remote authenticated callers cannot specify render.watermark.path; use a named campaign profile"
+_REMOTE_BLOCKED_SECTIONS: frozenset[str] = frozenset({"paths", "queue", "server"})
+_REMOTE_ALLOWED_LLM_KEYS: frozenset[str] = frozenset({"enabled", "trim_setup"})
+_REMOTE_BLOCKED_KEYS: dict[str, frozenset[str]] = {
+    "bg_music": frozenset({"track", "track_dir"}),
+    "reframe": frozenset({"det_model", "seg_model"}),
+}
 
 _LAYOUT_MODE_CATALOG: tuple[dict[str, Any], ...] = (
     {
@@ -224,6 +237,47 @@ def _merge_caption_style(
     return merged, None
 
 
+def _check_remote_overrides(
+    overrides: dict[str, Any] | None,
+    *,
+    is_remote: bool,
+) -> dict[str, Any] | None:
+    """Reject SSRF, secret-exfiltration, and local-path overrides from remote authenticated callers."""
+    if not is_remote or overrides is None:
+        return overrides
+    if not isinstance(overrides, dict):
+        raise ValueError("overrides must be a JSON object")
+
+    for section in sorted(_REMOTE_BLOCKED_SECTIONS):
+        if section in overrides and overrides[section] is not None:
+            raise ValueError(f"Remote authenticated callers cannot override '{section}' configuration")
+
+    if "llm" in overrides and overrides["llm"] is not None:
+        llm_ov = overrides["llm"]
+        if not isinstance(llm_ov, dict):
+            raise ValueError("Invalid overrides.llm: must be a JSON object")
+        for key, val in llm_ov.items():
+            if key not in _REMOTE_ALLOWED_LLM_KEYS:
+                raise ValueError(f"Remote authenticated callers cannot override 'llm.{key}'")
+            if not isinstance(val, bool):
+                raise ValueError(f"Remote authenticated callers may only set boolean 'llm.{key}'")
+
+    for section, blocked_keys in _REMOTE_BLOCKED_KEYS.items():
+        sec_val = overrides.get(section)
+        if isinstance(sec_val, dict):
+            for key in sorted(blocked_keys):
+                if key in sec_val:
+                    raise ValueError(f"Remote authenticated callers cannot override '{section}.{key}'")
+
+    ren = overrides.get("render")
+    if isinstance(ren, dict):
+        wm = ren.get("watermark")
+        if isinstance(wm, dict) and "path" in wm:
+            raise ValueError(_REMOTE_WATERMARK_PATH_ERROR)
+
+    return overrides
+
+
 def _merge_style_and_zoom(
     overrides: dict[str, Any] | None,
     caption_style: str = "",
@@ -232,6 +286,8 @@ def _merge_style_and_zoom(
     credit_text: str = "",
     credit_platform: str = "auto",
     no_credit: bool = False,
+    censor: bool | None = None,
+    censor_audio: str = "",
 ) -> tuple[dict[str, Any] | None, str | None]:
     eff, err = _merge_caption_style(overrides, caption_style)
     if err is not None:
@@ -273,6 +329,21 @@ def _merge_style_and_zoom(
             if clean_cp != "auto":
                 cap_ov["credit_platform"] = clean_cp
         merged["captions"] = cap_ov
+        eff = merged
+
+    clean_ca = (censor_audio or "").strip().lower()
+    if clean_ca and clean_ca not in VALID_CENSOR_MODES:
+        return None, f"Invalid censor_audio '{censor_audio}'. Must be one of {list(VALID_CENSOR_MODES)}"
+    if censor is not None or clean_ca:
+        merged = dict(eff) if isinstance(eff, dict) else {}
+        cen_ov = dict(merged.get("censor") or {}) if isinstance(merged.get("censor"), dict) else {}
+        if clean_ca:
+            cen_ov["audio_mode"] = clean_ca
+            if clean_ca in ("mute", "bleep") and censor is None:
+                cen_ov["enabled"] = True
+        if censor is not None:
+            cen_ov["enabled"] = bool(censor)
+        merged["censor"] = cen_ov
         eff = merged
 
     return eff, None
@@ -442,7 +513,12 @@ def _build_transport_security(config: Config) -> TransportSecuritySettings | Non
     )
 
 
-def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
+def build_server(
+    config: Config,
+    queue: JobQueue | None = None,
+    *,
+    dashboard_url: str | None = None,
+) -> MCPServer:
     """Construct and register all MCP tools, resources, prompts, and HTTP routes on a fresh MCPServer instance."""
     api_keys = config.server.api_keys
     verifier = ApiKeyTokenVerifier(api_keys) if api_keys else None
@@ -468,6 +544,16 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
     job_queue = queue or JobQueue(config)
     segment_owners: dict[str, set[str]] = {}
     segment_owners_lock = threading.Lock()
+
+    def _touch_mcp(tool_name: str) -> None:
+        try:
+            mcp_telemetry.record_mcp_activity(
+                job_queue.db_path,
+                pid=os.getpid(),
+                tool_name=tool_name,
+            )
+        except Exception:  # noqa: BLE001
+            pass
 
     def _record_segment_owner(user_id: str, result: dict[str, Any]) -> None:
         if not user_id or not isinstance(result, dict):
@@ -627,6 +713,7 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
     @server.tool(name="get_version", annotations=_READ_ONLY_LOCAL)
     async def get_version_info() -> dict[str, Any]:
         """Return the installed QuiK-Clip package version, install mode ('repo' or 'package'), and data/cache roots."""
+        _touch_mcp("get_version")
         try:
             return {
                 "ok": True,
@@ -642,14 +729,20 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
     @server.tool(annotations=_READ_ONLY_LOCAL)
     async def check_health() -> dict[str, Any]:
         """Verify CUDA GPU, PyTorch, FFmpeg, yt-dlp, faster-whisper, model cache, and pipeline tool readiness."""
+        _touch_mcp("check_health")
         try:
-            return await asyncio.to_thread(check_environment, config)
+            res = await asyncio.to_thread(check_environment, config)
+            if dashboard_url and isinstance(res, dict):
+                res = dict(res)
+                res["dashboard_url"] = dashboard_url
+            return res
         except Exception as exc:  # noqa: BLE001
             return {"error": str(exc)}
 
     @server.tool(annotations=_READ_ONLY_LOCAL)
     async def get_config() -> dict[str, Any]:
         """Return the active 9-section pipeline config (detection, asr, captions, reframe, bg_music, render, queue, paths, server) with API keys redacted."""
+        _touch_mcp("get_config")
         try:
             return {"ok": True, "config": _redacted_config_dict(config)}
         except Exception as exc:  # noqa: BLE001
@@ -658,6 +751,7 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
     @server.tool(annotations=_READ_ONLY_LOCAL)
     async def list_styles() -> dict[str, Any]:
         """List the 4 vertical 9:16 layout modes (with aliases pip/dual, plus experimental dynamic mode), 5 caption style presets, and 6 DMCA-safe background audio presets with active defaults."""
+        _touch_mcp("list_styles")
         try:
             presets = [
                 {
@@ -687,6 +781,13 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
                 }
                 for name, p in CAPTION_PRESETS.items()
             ]
+            is_remote = get_access_token() is not None
+            campaigns = list_campaigns(config.root_dir)
+            if is_remote:
+                campaigns = [
+                    {k: v for k, v in entry.items() if k != "source_path"}
+                    for entry in campaigns
+                ]
             return {
                 "ok": True,
                 "default_mode": config.reframe.default_mode,
@@ -698,6 +799,7 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
                 "safe_zones": list(SAFE_ZONE_PROFILES.keys()),
                 "default_bg_preset": config.bg_music.preset,
                 "bg_presets": presets,
+                "campaigns": campaigns,
             }
         except Exception as exc:  # noqa: BLE001
             return {"error": str(exc)}
@@ -718,6 +820,7 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
         ] = None,
     ) -> dict[str, Any]:
         """Scan a local OBS/recording folder newest-first (local stdio only; disabled for remote authenticated callers)."""
+        _touch_mcp("list_recordings")
         try:
             if get_access_token() is not None:
                 return {"error": _REMOTE_LOCAL_SCAN_ERROR}
@@ -795,9 +898,14 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
             ),
         ] = None,
         export_kits: Annotated[
-            bool,
-            Field(description="When true, generate cover.jpg, post.txt, and .kit.zip Publish Kits for each rendered clip."),
-        ] = False,
+            bool | None,
+            Field(
+                description=(
+                    "When true, generate cover.jpg, post.txt, and .kit.zip Publish Kits for each rendered clip. "
+                    "Pass false to explicitly disable even if a campaign sets export_kits=true; omit to inherit campaign default."
+                )
+            ),
+        ] = None,
         fresh: Annotated[
             bool,
             Field(description="When true, bypass cached pipeline_stamp/signal artifacts and re-analyze from scratch."),
@@ -814,11 +922,34 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
             bool,
             Field(description="When true, disable the in-clip streamer credit badge."),
         ] = False,
+        chat_only: Annotated[
+            bool,
+            Field(
+                description=(
+                    "When true, force the zero-full-download chat-burst fast-path (e.g. Twitch chat JSON) "
+                    "instead of downloading and transcribing the entire VOD."
+                )
+            ),
+        ] = False,
+        campaign: Annotated[
+            str,
+            Field(description="Optional reusable campaign/bounty profile name (local callers may also pass a file path)."),
+        ] = "",
+        censor: Annotated[
+            bool | None,
+            Field(description="Optional toggle to enable profanity censoring on captions, hooks, and audio."),
+        ] = None,
+        censor_audio: Annotated[
+            str,
+            Field(description="Optional audio censor mode: 'none', 'mute', or 'bleep'."),
+        ] = "",
     ) -> dict[str, Any]:
         """Enqueue an async multi-clip vertical render job (supports v3.2 overrides like render.trim_silence, render.sfx_enabled, render.sfx_preset, render.render_workers, captions.export_srt, captions.llm_proofread; clip outputs include srt and srt_download_url). Poll get_job_status(job_id) every poll_after_sec."""
+        _touch_mcp("submit_clip_job")
         try:
             tok = get_access_token()
-            if tok is not None:
+            is_remote = tok is not None
+            if is_remote:
                 eff_user_id = _token_user_id(tok) or "default"
                 if not _is_http_url(source):
                     return {"error": _REMOTE_URL_ERROR}
@@ -827,25 +958,44 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
 
             if max_clips is not None and int(max_clips) < 0:
                 return {"error": "max_clips must be >= 0 (0 = unlimited)"}
-            eff_mode, mode_err = _resolve_valid_mode(mode, config.reframe.default_mode)
+            safe_overrides = _check_remote_overrides(overrides, is_remote=is_remote)
+            clean_campaign = (campaign or "").strip()
+            camp_profile = None
+            if clean_campaign:
+                camp_profile = load_campaign(
+                    clean_campaign,
+                    root_dir=config.root_dir,
+                    allow_file_path=not is_remote,
+                )
+            default_mode = (camp_profile.mode if (camp_profile is not None and camp_profile.mode) else config.reframe.default_mode)
+            eff_mode, mode_err = _resolve_valid_mode(mode, default_mode)
             if mode_err is not None or eff_mode is None:
                 return {"error": mode_err or "Invalid mode"}
             eff_overrides, opt_err = _merge_style_and_zoom(
-                overrides,
+                safe_overrides,
                 caption_style=caption_style,
                 safe_zone=safe_zone,
                 punch_zoom=punch_zoom,
                 credit_text=credit_text,
                 credit_platform=credit_platform,
                 no_credit=bool(no_credit),
+                censor=censor,
+                censor_audio=censor_audio,
             )
             if opt_err is not None:
                 return {"error": opt_err}
+            apply_campaign_to_config(
+                config,
+                clean_campaign or None,
+                overrides=eff_overrides,
+                allow_file_path=not is_remote,
+            )
             ok, err = validate_source(source, require_absolute_local=True)
             if not ok:
                 return {"error": err}
+            eff_export_kits: bool | None = export_kits
 
-            return await asyncio.to_thread(
+            res = await asyncio.to_thread(
                 job_queue.enqueue,
                 source=source,
                 user_id=eff_user_id,
@@ -853,9 +1003,17 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
                 max_clips=max_clips,
                 overrides=eff_overrides,
                 require_absolute_local=True,
-                export_kits=bool(export_kits),
+                export_kits=eff_export_kits,
                 fresh=bool(fresh),
+                origin="mcp",
+                chat_only=bool(chat_only),
+                campaign=clean_campaign,
+                allow_campaign_file_path=not is_remote,
             )
+            if dashboard_url and isinstance(res, dict) and res.get("ok"):
+                res = dict(res)
+                res["dashboard_url"] = dashboard_url
+            return res
         except Exception as exc:  # noqa: BLE001
             return {"error": str(exc)}
 
@@ -871,12 +1029,14 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
         ] = False,
     ) -> dict[str, Any]:
         """Fetch status, stage, progress, eta_sec, poll_after_sec, and clip outputs for a job. Returns {ok, job_id, status, stage, progress, eta_sec, poll_after_sec, result, ...} or {error}."""
+        _touch_mcp("get_job_status")
         try:
             clean_id = (job_id or "").strip()
             if not clean_id:
                 return {"error": "job_id cannot be empty"}
             res = await asyncio.to_thread(job_queue.get_status, clean_id)
             tok = get_access_token()
+            is_remote = tok is not None
             if tok is not None and res.get("ok"):
                 if res.get("user_id") != _token_user_id(tok):
                     return {"error": f"Job not found: {clean_id}"}
@@ -884,17 +1044,35 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
             if export_kits and res.get("ok") and isinstance(res.get("result"), dict):
                 clips = res["result"].get("clips")
                 if isinstance(clips, list):
+                    job_params = res.get("params") if isinstance(res.get("params"), dict) else {}
+                    job_campaign = str(job_params.get("campaign") or "").strip()
+                    raw_job_ov = job_params.get("overrides")
+                    job_ov = dict(raw_job_ov) if isinstance(raw_job_ov, dict) else None
+                    if job_ov is not None:
+                        job_ov.pop("_ui", None)
+                        job_ov = _check_remote_overrides(job_ov, is_remote=is_remote)
+                    eff_cfg, _job_camp_profile = apply_campaign_to_config(
+                        config,
+                        job_campaign or None,
+                        overrides=job_ov or None,
+                        allow_file_path=not is_remote,
+                    )
+
                     def _ensure_kits() -> None:
                         changed = False
                         for clip_item in clips:
                             if isinstance(clip_item, dict) and not clip_item.get("kit_path"):
                                 kit = build_publish_kit(
                                     clip_item,
-                                    default_hashtags=config.render.default_hashtags,
-                                    description=config.render.post_description,
-                                    extra_lines=config.render.post_extra_lines,
-                                    max_hashtags=config.render.max_hashtags,
-                                    handle=config.reframe.handle,
+                                    default_hashtags=eff_cfg.render.default_hashtags,
+                                    credit_text=str(clip_item.get("credit_text") or ""),
+                                    credit_platform=str(clip_item.get("credit_platform") or ""),
+                                    description=eff_cfg.render.post_description,
+                                    extra_lines=eff_cfg.render.post_extra_lines,
+                                    max_hashtags=eff_cfg.render.max_hashtags,
+                                    handle=eff_cfg.reframe.handle,
+                                    story_setup=str(clip_item.get("story_setup") or ""),
+                                    censor_config=eff_cfg.censor,
                                 )
                                 if kit:
                                     clip_item.update(kit)
@@ -916,6 +1094,7 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
         ],
     ) -> dict[str, Any]:
         """Safely cancel an active job, terminate child FFmpeg/yt-dlp processes, and preserve any already-completed clips."""
+        _touch_mcp("cancel_job")
         try:
             clean_id = (job_id or "").strip()
             if not clean_id:
@@ -939,6 +1118,7 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
         ] = 20,
     ) -> dict[str, Any]:
         """List recent clip jobs (most recent first)."""
+        _touch_mcp("list_jobs")
         try:
             tok = get_access_token()
             if tok is not None:
@@ -978,20 +1158,34 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
                 )
             ),
         ] = None,
+        campaign: Annotated[
+            str,
+            Field(description="Optional reusable campaign/bounty profile name (local callers may also pass a file path)."),
+        ] = "",
     ) -> dict[str, Any]:
         """Analyze a video/VOD and return virality-ranked highlight [start, end] candidates without rendering MP4s."""
+        _touch_mcp("detect_highlights")
         try:
-            if get_access_token() is not None and not _is_http_url(source):
+            tok = get_access_token()
+            is_remote = tok is not None
+            if is_remote and not _is_http_url(source):
                 return {"error": _REMOTE_URL_ERROR}
             if max_clips is not None and int(max_clips) < 0:
                 return {"error": "max_clips must be >= 0 (0 = unlimited)"}
-            cfg = apply_overrides(config, overrides)
+            safe_overrides = _check_remote_overrides(overrides, is_remote=is_remote)
+            cfg, camp_profile = apply_campaign_to_config(
+                config,
+                campaign,
+                overrides=safe_overrides,
+                allow_file_path=not is_remote,
+            )
             return await asyncio.to_thread(
                 pipeline_detect_highlights,
                 source,
                 cfg,
                 max_clips=max_clips,
                 require_absolute_local=True,
+                **({"campaign_profile": camp_profile} if camp_profile is not None else {}),
             )
         except Exception as exc:  # noqa: BLE001
             return {"error": str(exc)}
@@ -1063,9 +1257,14 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
             ),
         ] = None,
         export_kits: Annotated[
-            bool,
-            Field(description="When true, generate cover.jpg, post.txt, and .kit.zip Publish Kit alongside the MP4."),
-        ] = False,
+            bool | None,
+            Field(
+                description=(
+                    "When true, generate cover.jpg, post.txt, and .kit.zip Publish Kit alongside the MP4. "
+                    "Pass false to explicitly disable even if a campaign sets export_kits=true; omit to inherit campaign default."
+                )
+            ),
+        ] = None,
         layout_cuts: Annotated[
             str,
             Field(
@@ -1084,26 +1283,62 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
             bool,
             Field(description="When true, disable the in-clip streamer credit badge."),
         ] = False,
+        chat_only: Annotated[
+            bool,
+            Field(
+                description=(
+                    "When true, force the zero-full-download chat-burst fast-path (e.g. Twitch chat JSON) "
+                    "instead of downloading and transcribing the entire VOD."
+                )
+            ),
+        ] = False,
+        campaign: Annotated[
+            str,
+            Field(description="Optional reusable campaign/bounty profile name (local callers may also pass a file path)."),
+        ] = "",
+        censor: Annotated[
+            bool | None,
+            Field(description="Optional toggle to enable profanity censoring on captions, hooks, and audio."),
+        ] = None,
+        censor_audio: Annotated[
+            str,
+            Field(description="Optional audio censor mode: 'none', 'mute', or 'bleep'."),
+        ] = "",
     ) -> dict[str, Any]:
         """Synchronously render one [start, end] 9:16 vertical clip (supports v3.2 overrides render.trim_silence, render.sfx_enabled, render.sfx_preset, render.render_workers, captions.export_srt, captions.llm_proofread). Returns {ok, clip, download_url?, srt?, srt_download_url?, meta, music_credit, start, end, hook, mode, kit_path?} or {error}."""
+        _touch_mcp("render_segment")
         try:
             tok = get_access_token()
-            if tok is not None and not _is_http_url(source):
+            is_remote = tok is not None
+            if is_remote and not _is_http_url(source):
                 return {"error": _REMOTE_URL_ERROR}
-            eff_mode, mode_err = _resolve_valid_mode(mode, config.reframe.default_mode)
+            safe_overrides = _check_remote_overrides(overrides, is_remote=is_remote)
+            clean_campaign = (campaign or "").strip()
+            camp_profile = None
+            if clean_campaign:
+                camp_profile = load_campaign(
+                    clean_campaign,
+                    root_dir=config.root_dir,
+                    allow_file_path=not is_remote,
+                )
+            default_mode = (camp_profile.mode if (camp_profile is not None and camp_profile.mode) else config.reframe.default_mode)
+            eff_mode, mode_err = _resolve_valid_mode(mode, default_mode)
             if mode_err is not None or eff_mode is None:
                 return {"error": mode_err or "Invalid mode"}
             eff_overrides, opt_err = _merge_style_and_zoom(
-                overrides,
+                safe_overrides,
                 caption_style=caption_style,
                 safe_zone=safe_zone,
                 punch_zoom=punch_zoom,
                 credit_text=credit_text,
                 credit_platform=credit_platform,
                 no_credit=bool(no_credit),
+                censor=censor,
+                censor_audio=censor_audio,
             )
             if opt_err is not None:
                 return {"error": opt_err}
+            eff_export_kits: bool | None = export_kits
 
             def _locked_render() -> dict[str, Any]:
                 with _RENDER_SEGMENT_LOCK:
@@ -1117,11 +1352,13 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
                         bg_music=bg_music,
                         require_absolute_local=True,
                         overrides=eff_overrides,
-                        export_kits=bool(export_kits),
+                        export_kits=eff_export_kits,
                         layout_cuts=layout_cuts or None,
                         credit_text=credit_text or None,
                         credit_platform=credit_platform,
                         no_credit=bool(no_credit),
+                        campaign=clean_campaign,
+                        allow_campaign_file_path=not is_remote,
                     )
 
             res = await asyncio.to_thread(_locked_render)
@@ -1160,6 +1397,7 @@ def build_server(config: Config, queue: JobQueue | None = None) -> MCPServer:
         ] = 0.75,
     ) -> dict[str, Any]:
         """Decode stream specs, EBU R128 loudness/dynamics, Silero VAD voice map, and optional low-confidence ASR word flags for a local file."""
+        _touch_mcp("inspect_audio")
         try:
             if get_access_token() is not None:
                 return {"error": _REMOTE_INSPECT_AUDIO_ERROR}
@@ -1213,6 +1451,17 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--path", default=None)
     parser.add_argument("--stateless", action="store_true", default=None)
     parser.add_argument("--public-base-url", default=None)
+    parser.add_argument(
+        "--ui-port",
+        type=int,
+        default=None,
+        help=f"Port for the auto-launched Live Production Dashboard sidecar on 127.0.0.1 (default: {DEFAULT_UI_PORT}, 0 = disabled)",
+    )
+    parser.add_argument(
+        "--no-ui",
+        action="store_true",
+        help="Disable the auto-launched Live Production Dashboard sidecar",
+    )
     args = parser.parse_args(argv)
 
     cfg_path = args.config or _env_first("QUIK_CLIP_CONFIG", "DROPZONE_CONFIG")
@@ -1232,6 +1481,15 @@ def main(argv: list[str] | None = None) -> None:
         if args.public_base_url is not None
         else (_env_first("QUIK_CLIP_PUBLIC_BASE_URL", "DROPZONE_PUBLIC_BASE_URL") or cfg.server.public_base_url)
     )
+    env_ui_port = _env_first("QUIK_CLIP_UI_PORT", "DROPZONE_UI_PORT")
+    if args.no_ui:
+        ui_port = 0
+    elif args.ui_port is not None:
+        ui_port = args.ui_port
+    elif env_ui_port is not None:
+        ui_port = int(env_ui_port)
+    else:
+        ui_port = DEFAULT_UI_PORT
 
     cfg = apply_overrides(
         cfg,
@@ -1246,27 +1504,93 @@ def main(argv: list[str] | None = None) -> None:
             }
         },
     )
-    server = build_server(cfg)
-    if transport == "stdio":
-        server.run(transport="stdio")
-        return
+    job_queue = JobQueue(cfg)
+    ui_server = None
+    ui_thread: threading.Thread | None = None
+    mcp_registered = False
+    try:
+        dashboard_url: str | None = None
+        if ui_port > 0:
+            from .pipeline import log_err
+            from .ui_server import create_ui_server
 
-    ts = _build_transport_security(cfg)
-    if transport == "streamable-http":
-        kwargs: dict[str, Any] = {
-            "host": host,
-            "port": port,
-            "streamable_http_path": path,
-            "stateless_http": stateless,
-        }
-        if ts is not None:
-            kwargs["transport_security"] = ts
-        server.run(transport="streamable-http", **kwargs)
-    else:
-        kwargs = {"host": host, "port": port}
-        if ts is not None:
-            kwargs["transport_security"] = ts
-        server.run(transport="sse", **kwargs)
+            try:
+                ui_server = create_ui_server(
+                    cfg,
+                    host="127.0.0.1",
+                    port=ui_port,
+                    queue=job_queue,
+                    config_path=cfg_path,
+                )
+            except OSError as exc:
+                if exc.errno == errno.EADDRINUSE or "address already in use" in str(exc).lower():
+                    dashboard_url = f"http://127.0.0.1:{ui_port}/live"
+                    log_err(
+                        f"[mcp] Live Production Dashboard port {ui_port} already in use; "
+                        f"assuming existing dashboard at {dashboard_url}"
+                    )
+                else:
+                    raise
+            else:
+                bound_ui_port = int(ui_server.server_address[1])
+                ui_thread = threading.Thread(
+                    target=ui_server.serve_forever,
+                    kwargs={"poll_interval": 0.5},
+                    name="dz-live-ui",
+                    daemon=True,
+                )
+                ui_thread.start()
+                dashboard_url = f"http://127.0.0.1:{bound_ui_port}/live"
+                log_err(f"[mcp] Live Production Dashboard at {dashboard_url}")
+
+        server = build_server(cfg, queue=job_queue, dashboard_url=dashboard_url)
+
+        try:
+            mcp_telemetry.register_mcp_server(
+                job_queue.db_path,
+                pid=os.getpid(),
+                transport=transport,
+                host=host,
+                port=port,
+                path=path,
+            )
+            mcp_registered = True
+        except Exception:  # noqa: BLE001
+            pass
+
+        if transport == "stdio":
+            server.run(transport="stdio")
+            return
+
+        ts = _build_transport_security(cfg)
+        if transport == "streamable-http":
+            kwargs: dict[str, Any] = {
+                "host": host,
+                "port": port,
+                "streamable_http_path": path,
+                "stateless_http": stateless,
+            }
+            if ts is not None:
+                kwargs["transport_security"] = ts
+            server.run(transport="streamable-http", **kwargs)
+        else:
+            kwargs = {"host": host, "port": port}
+            if ts is not None:
+                kwargs["transport_security"] = ts
+            server.run(transport="sse", **kwargs)
+    finally:
+        if mcp_registered:
+            try:
+                mcp_telemetry.unregister_mcp_server(job_queue.db_path, pid=os.getpid())
+            except Exception:  # noqa: BLE001
+                pass
+        if ui_server is not None:
+            from .ui_server import shutdown_ui_server
+
+            shutdown_ui_server(ui_server)
+            if ui_thread is not None:
+                ui_thread.join(timeout=2.0)
+        job_queue.shutdown(wait=False)
 
 
 if __name__ == "__main__":

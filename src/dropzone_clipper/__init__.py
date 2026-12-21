@@ -12,7 +12,13 @@ from typing import Any
 
 from .config import DEFAULT_ROOT_DIR, apply_overrides, load_config
 from .paths import PACKAGE_DIST_NAME, get_version
-from .pipeline import check_environment, clean_work_dir, detect_highlights, run_pipeline
+from .pipeline import (
+    apply_campaign_to_config,
+    check_environment,
+    clean_work_dir,
+    detect_highlights,
+    run_pipeline,
+)
 from .publish_kit import build_publish_kit
 from .queue import JobQueue
 from .signals import download_twitch_chat, extract_twitch_vod_id
@@ -133,14 +139,33 @@ def build_cli_overrides(args: argparse.Namespace) -> dict[str, Any]:
     workers = getattr(args, "workers", None)
     if workers is not None:
         overrides.setdefault("render", {})["render_workers"] = max(1, min(4, int(workers)))
+    censor_audio = getattr(args, "censor_audio", None)
+    if censor_audio is not None:
+        overrides.setdefault("censor", {})["audio_mode"] = censor_audio
+        if censor_audio in ("mute", "bleep") or getattr(args, "censor", False):
+            overrides.setdefault("censor", {})["enabled"] = True
+    elif getattr(args, "censor", False):
+        overrides.setdefault("censor", {})["enabled"] = True
+    if getattr(args, "no_llm_hooks", False):
+        overrides.setdefault("llm", {})["enabled"] = False
     return overrides
 
 
 def cmd_detect(args: argparse.Namespace) -> None:
     cfg = load_config(getattr(args, "config", None))
     cli_ov = build_cli_overrides(args)
-    if cli_ov:
-        cfg = apply_overrides(cfg, cli_ov)
+    try:
+        cfg, camp_profile = apply_campaign_to_config(
+            cfg,
+            getattr(args, "campaign", None),
+            overrides=cli_ov or None,
+        )
+    except Exception as exc:  # noqa: BLE001
+        if args.json:
+            print(json.dumps({"error": str(exc)}, indent=2))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
     work_dir = Path(args.work_dir) if args.work_dir is not None else cfg.resolve_path(cfg.paths.work_dir)
     res = detect_highlights(
         source=args.source,
@@ -151,6 +176,7 @@ def cmd_detect(args: argparse.Namespace) -> None:
         chat_path=args.chat,
         chat_only=args.chat_only,
         work_dir=work_dir,
+        **({"campaign_profile": camp_profile} if camp_profile is not None else {}),
     )
     if args.json:
         print(json.dumps(res, indent=2))
@@ -173,11 +199,27 @@ def cmd_detect(args: argparse.Namespace) -> None:
 def cmd_run(args: argparse.Namespace) -> None:
     cfg = load_config(getattr(args, "config", None))
     cli_ov = build_cli_overrides(args)
-    if cli_ov:
-        cfg = apply_overrides(cfg, cli_ov)
+    try:
+        cfg, camp_profile = apply_campaign_to_config(
+            cfg,
+            getattr(args, "campaign", None),
+            overrides=cli_ov or None,
+        )
+    except Exception as exc:  # noqa: BLE001
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
 
     work_dir = Path(args.work_dir) if args.work_dir is not None else cfg.resolve_path(cfg.paths.work_dir)
     output_dir = Path(args.output_dir) if args.output_dir is not None else cfg.resolve_path(cfg.paths.output_dir)
+    if getattr(args, "no_kits", False):
+        eff_export_kits: bool | None = False
+    elif getattr(args, "export_kits", False):
+        eff_export_kits = True
+    else:
+        eff_export_kits = None
 
     res = run_pipeline(
         source=args.source,
@@ -201,12 +243,13 @@ def cmd_run(args: argparse.Namespace) -> None:
         pre_roll=args.pre_roll,
         work_dir=work_dir,
         output_dir=output_dir,
-        export_kits=bool(getattr(args, "export_kits", False)),
+        export_kits=eff_export_kits,
         fresh=bool(getattr(args, "fresh", False)),
         layout_cuts=getattr(args, "layout_cuts", None),
         credit_text=getattr(args, "credit", None),
         credit_platform=getattr(args, "credit_platform", "auto"),
         no_credit=bool(getattr(args, "no_credit", False)),
+        **({"campaign_profile": camp_profile} if camp_profile is not None else {}),
     )
     if getattr(args, "json", False):
         print(json.dumps(res, indent=2))
@@ -229,6 +272,14 @@ def cmd_run(args: argparse.Namespace) -> None:
 
 def cmd_outputs(args: argparse.Namespace) -> None:
     cfg = load_config(getattr(args, "config", None))
+    try:
+        cfg, _camp_profile = apply_campaign_to_config(cfg, getattr(args, "campaign", None))
+    except Exception as exc:  # noqa: BLE001
+        if args.json:
+            print(json.dumps({"error": str(exc)}, indent=2))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
     if args.job_id:
         queue = JobQueue(cfg, recover_orphans=False)
         try:
@@ -252,6 +303,7 @@ def cmd_outputs(args: argparse.Namespace) -> None:
                                 extra_lines=cfg.render.post_extra_lines,
                                 max_hashtags=cfg.render.max_hashtags,
                                 handle=cfg.reframe.handle,
+                                censor_config=cfg.censor,
                             )
                         )
                         changed = True
@@ -290,6 +342,8 @@ def cmd_outputs(args: argparse.Namespace) -> None:
                 mdata = json.loads(meta_p.read_text(encoding="utf-8"))
                 entry["hook"] = mdata.get("hook", "")
                 entry["music_credit"] = mdata.get("music_credit")
+                if mdata.get("story_setup"):
+                    entry["story_setup"] = mdata.get("story_setup")
             except (OSError, json.JSONDecodeError):
                 pass
         if args.export_kits:
@@ -301,6 +355,7 @@ def cmd_outputs(args: argparse.Namespace) -> None:
                     extra_lines=cfg.render.post_extra_lines,
                     max_hashtags=cfg.render.max_hashtags,
                     handle=cfg.reframe.handle,
+                    censor_config=cfg.censor,
                 )
             )
         items.append(entry)
@@ -334,8 +389,18 @@ def cmd_watch(args: argparse.Namespace) -> None:
 
     cfg = load_config(getattr(args, "config", None))
     cli_ov = build_cli_overrides(args)
-    if cli_ov:
-        cfg = apply_overrides(cfg, cli_ov)
+    try:
+        cfg, camp_profile = apply_campaign_to_config(
+            cfg,
+            getattr(args, "campaign", None),
+            overrides=cli_ov or None,
+        )
+    except Exception as exc:  # noqa: BLE001
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
     results = watch_folder(
         Path(args.folder),
         cfg,
@@ -351,6 +416,7 @@ def cmd_watch(args: argparse.Namespace) -> None:
         settle_sec=args.settle,
         process_existing=bool(args.process_existing),
         once=bool(args.once),
+        **({"campaign_profile": camp_profile} if camp_profile is not None else {}),
     )
     if args.json:
         print(json.dumps({"ok": True, "processed": results}, indent=2))
@@ -366,8 +432,15 @@ def cmd_watch(args: argparse.Namespace) -> None:
 def cmd_ui(args: argparse.Namespace) -> None:
     from .ui_server import serve_ui
 
-    cfg = load_config(getattr(args, "config", None))
-    serve_ui(cfg, host=args.host, port=args.port, open_browser=bool(args.open))
+    cfg_path = getattr(args, "config", None)
+    cfg = load_config(cfg_path)
+    serve_ui(
+        cfg,
+        host=args.host,
+        port=args.port,
+        open_browser=bool(args.open),
+        config_path=cfg_path,
+    )
 
 
 def cmd_inspect_audio(args: argparse.Namespace) -> None:
@@ -449,6 +522,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_det.add_argument("--no-asr", action="store_true", help="Skip Whisper transcription")
     p_det.add_argument("--chat", default="", help="Path to chat JSON")
     p_det.add_argument("--chat-only", action="store_true", help="Select from chat spikes only")
+    p_det.add_argument("--campaign", default=None, help="Reusable campaign/bounty profile name or file path")
     p_det.add_argument("--work-dir", default=None)
     p_det.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
 
@@ -535,8 +609,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Platform icon for in-clip streamer credit badge ('auto', 'youtube', 'twitch', 'kick', or 'none')",
     )
     p_run.add_argument("--no-credit", action="store_true", help="Disable in-clip streamer credit badge")
+    p_run.add_argument("--campaign", default=None, help="Reusable campaign/bounty profile name or file path")
+    p_run.add_argument("--censor", action="store_true", help="Enable profanity censoring for captions, hooks, and audio")
+    p_run.add_argument(
+        "--censor-audio",
+        choices=["none", "mute", "bleep"],
+        default=None,
+        help="Audio profanity censor mode ('none', 'mute', or 'bleep')",
+    )
+    p_run.add_argument("--no-llm-hooks", action="store_true", help="Disable LLM curiosity-gap hook and story-setup generation")
     p_run.add_argument("--workers", type=int, default=None, help="Parallel clip render workers (1-4)")
     p_run.add_argument("--export-kits", action="store_true", help="Generate cover.jpg, post.txt, and .kit.zip Publish Kits")
+    p_run.add_argument("--no-kits", action="store_true", help="Disable Publish Kits (overrides campaign export_kits=true)")
     p_run.add_argument("--fresh", action="store_true", help="Bypass cached signal/stamp files and re-analyze from scratch")
     p_run.add_argument("--work-dir", default=None)
     p_run.add_argument("--output-dir", default=None)
@@ -548,6 +632,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_out.add_argument("--output-dir", default=None, help="Override output directory to list")
     p_out.add_argument("--limit", type=int, default=20, help="Max clips to list when job_id is omitted")
     p_out.add_argument("--export-kits", action="store_true", help="Generate Publish Kits (.cover.jpg, .post.txt, .kit.zip)")
+    p_out.add_argument("--campaign", default=None, help="Reusable campaign/bounty profile name or file path")
     p_out.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
 
     p_clean = sub.add_parser("clean", help="Remove stale scratch files from work_dir while preserving SQLite DB and watcher state")
@@ -607,6 +692,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Proofread low-confidence Whisper words via configured LLM",
     )
     p_watch.add_argument("--no-srt", action="store_true", help="Skip exporting companion .srt subtitle files")
+    p_watch.add_argument("--campaign", default=None, help="Reusable campaign/bounty profile name or file path")
+    p_watch.add_argument("--censor", action="store_true", help="Enable profanity censoring for captions, hooks, and audio")
+    p_watch.add_argument(
+        "--censor-audio",
+        choices=["none", "mute", "bleep"],
+        default=None,
+        help="Audio profanity censor mode ('none', 'mute', or 'bleep')",
+    )
     p_watch.add_argument("--workers", type=int, default=None, help="Parallel clip render workers (1-4)")
     p_watch.add_argument("--no-kits", action="store_true", help="Skip generating Publish Kits")
     p_watch.add_argument("--poll", type=float, default=2.0, help="Folder polling interval in seconds")

@@ -14,10 +14,13 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from .campaigns import WatermarkSpec, build_watermark_filter
+from .censor import build_audio_censor_filter
 from .config import (
     BgMusicConfig,
     CaptionsConfig,
     RenderConfig,
+    WatermarkConfig,
     resolve_bg_music_config,
 )
 from .hw import detect_best_encoder, detect_encoder_chain, find_vaapi_device
@@ -862,6 +865,9 @@ def write_clip_metadata(
     music_credit: str | None = None,
     credit_text: str = "",
     credit_platform: str = "",
+    story_setup: str = "",
+    campaign: str = "",
+    censor_info: dict[str, Any] | None = None,
 ) -> Path:
     """Write per-clip {stem}.meta.json alongside the rendered video."""
     meta_path = output_path.with_suffix(".meta.json")
@@ -884,6 +890,14 @@ def write_clip_metadata(
     norm_platform = detect_credit_platform(credit_platform)
     if norm_platform:
         payload["credit_platform"] = norm_platform
+    clean_setup = str(story_setup or "").strip()
+    if clean_setup:
+        payload["story_setup"] = clean_setup
+    clean_campaign = str(campaign or "").strip()
+    if clean_campaign:
+        payload["campaign"] = clean_campaign
+    if censor_info:
+        payload["censor"] = censor_info
     meta_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return meta_path
 
@@ -1034,6 +1048,10 @@ def render_clip_nvenc(
     sfx_preset: str = "subtle",
     sfx_hook_time: float | None = 0.08,
     sfx_impact_times: Sequence[float] = (),
+    censor_spans: Sequence[tuple[float, float]] | None = None,
+    censor_audio_mode: str = "none",
+    censor_bleep_hz: int = 1000,
+    watermark: WatermarkConfig | WatermarkSpec | None = None,
 ) -> Path:
     """Single-pass FFmpeg render with encoder-chain fallback, static PNG PiP or legacy cutout, HDR->SDR tonemap, 2-pass loudnorm, limiter, and auto-ducked BG music."""
     if cancel_check is not None and cancel_check():
@@ -1062,6 +1080,11 @@ def render_clip_nvenc(
         and Path(pip_assets["bezel_png"]).exists()
     )
     has_overlay = overlay_path is not None and overlay_path.exists()
+    raw_wm_path = str(getattr(watermark, "path", "") or "").strip() if watermark is not None else ""
+    wm_path = Path(raw_wm_path) if raw_wm_path else None
+    has_watermark = wm_path is not None and wm_path.is_file()
+    if wm_path is not None and not has_watermark:
+        sys.stderr.write(f"[warn] watermark file not found, skipping: {wm_path}\n")
     fullscreen_ranges: list[tuple[float, float]] = []
     if dynamic_segments and dynamic_cam_box is not None:
         for seg in dynamic_segments:
@@ -1124,6 +1147,20 @@ def render_clip_nvenc(
         )
     has_sfx = sfx_chain is not None
 
+    censor_audio_chain = ""
+    has_audio_censor = False
+    eff_censor_mode = str(censor_audio_mode or "none").strip().lower()
+    if src_has_audio and censor_spans and eff_censor_mode in ("mute", "bleep"):
+        censor_audio_chain, has_audio_censor = build_audio_censor_filter(
+            censor_spans,
+            duration,
+            mode=eff_censor_mode,
+            sample_rate=ren_cfg.audio_sample_rate,
+            bleep_hz=int(censor_bleep_hz),
+            in_label="voice_raw",
+            out_label="voice_censored",
+        )
+
     bg_start_ss = 0.0
     if has_bg_file and bg_cfg is not None and bg_cfg.random_start_offset:
         try:
@@ -1161,7 +1198,16 @@ def render_clip_nvenc(
             "-ss", f"{start:.3f}",
             "-i", str(video_path),
         ])
-        use_fc = has_cutout or has_pip or has_dynamic or has_overlay or has_bg or has_sfx
+        use_fc = (
+            has_cutout
+            or has_pip
+            or has_dynamic
+            or has_overlay
+            or has_watermark
+            or has_bg
+            or has_sfx
+            or has_audio_censor
+        )
         if use_fc:
             chains: list[str] = []
             next_input_idx = 1
@@ -1208,7 +1254,7 @@ def render_clip_nvenc(
                 cx_expr, cy_expr = cutout_xy
                 out_lbl = (
                     "[with_pip]"
-                    if (has_dynamic or has_overlay or ass_filter)
+                    if (has_dynamic or has_overlay or has_watermark or ass_filter)
                     else "[outv]"
                 )
                 chains.append(
@@ -1221,7 +1267,7 @@ def render_clip_nvenc(
                 cx_expr, cy_expr = cutout_xy
                 out_lbl = (
                     "[with_cut]"
-                    if (has_dynamic or has_overlay or ass_filter)
+                    if (has_dynamic or has_overlay or has_watermark or ass_filter)
                     else "[outv]"
                 )
                 chains.append(
@@ -1232,7 +1278,7 @@ def render_clip_nvenc(
 
             if has_dynamic and dynamic_cam_filter:
                 chains.append(f"[vdyn]{dynamic_cam_filter}[v_cam_full]")
-                out_lbl = "[with_dyn]" if (has_overlay or ass_filter) else "[outv]"
+                out_lbl = "[with_dyn]" if (has_overlay or has_watermark or ass_filter) else "[outv]"
                 chains.append(
                     f"{cur_label}[v_cam_full]overlay=0:0:enable='{dynamic_enable_expr}'{out_lbl}"
                 )
@@ -1240,11 +1286,26 @@ def render_clip_nvenc(
 
             if has_overlay:
                 cmd.extend(["-c:v", "libvpx-vp9", "-i", str(overlay_path)])
-                out_lbl = "[pre_ass]" if ass_filter else "[outv]"
+                out_lbl = "[pre_ass]" if (has_watermark or ass_filter) else "[outv]"
                 chains.append(
                     f"{cur_label}[{next_input_idx}:v]overlay=0:0:eof_action=repeat{out_lbl}"
                 )
                 cur_label = out_lbl
+                next_input_idx += 1
+
+            if has_watermark and watermark is not None and wm_path is not None:
+                cmd.extend(["-i", str(wm_path)])
+                chains.append(
+                    build_watermark_filter(
+                        watermark,
+                        next_input_idx,
+                        cur_label,
+                        "[v_wm]",
+                        out_w=ren_cfg.width,
+                        out_h=ren_cfg.height,
+                    )
+                )
+                cur_label = "[v_wm]"
                 next_input_idx += 1
 
             if ass_filter:
@@ -1292,7 +1353,12 @@ def render_clip_nvenc(
                 chains.append(",".join(bg_steps))
                 if src_has_audio:
                     if has_sfx and sfx_chain is not None:
-                        chains.append(f"[0:a]asetpts=PTS-STARTPTS,{aformat_f}[main_a]")
+                        if has_audio_censor:
+                            chains.append(f"[0:a]asetpts=PTS-STARTPTS,{aformat_f}[voice_raw]")
+                            chains.append(censor_audio_chain)
+                            chains.append("[voice_censored]anull[main_a]")
+                        else:
+                            chains.append(f"[0:a]asetpts=PTS-STARTPTS,{aformat_f}[main_a]")
                         if bg_cfg.ducking.enabled:
                             chains.append("[main_a]asplit=2[main_sc][main_mix]")
                             chains.append(
@@ -1316,10 +1382,18 @@ def render_clip_nvenc(
                             chains.append("[mixed_sfx]anull[outa]")
                         audio_map = ["-map", "[outa]"]
                     else:
-                        voice_steps = ["asetpts=PTS-STARTPTS", aformat_f]
-                        if ren_cfg.loudnorm_enabled:
-                            voice_steps.append(loudnorm_f)
-                        chains.append(f"[0:a]{','.join(voice_steps)}[main_a]")
+                        if has_audio_censor:
+                            chains.append(f"[0:a]asetpts=PTS-STARTPTS,{aformat_f}[voice_raw]")
+                            chains.append(censor_audio_chain)
+                            if ren_cfg.loudnorm_enabled:
+                                chains.append(f"[voice_censored]{loudnorm_f}[main_a]")
+                            else:
+                                chains.append("[voice_censored]anull[main_a]")
+                        else:
+                            voice_steps = ["asetpts=PTS-STARTPTS", aformat_f]
+                            if ren_cfg.loudnorm_enabled:
+                                voice_steps.append(loudnorm_f)
+                            chains.append(f"[0:a]{','.join(voice_steps)}[main_a]")
                         if bg_cfg.ducking.enabled:
                             chains.append("[main_a]asplit=2[main_sc][main_mix]")
                             chains.append(
@@ -1351,7 +1425,12 @@ def render_clip_nvenc(
                         audio_map = ["-map", "[bg_prep]"]
             elif src_has_audio:
                 if has_sfx and sfx_chain is not None:
-                    chains.append(f"[0:a]asetpts=PTS-STARTPTS,{aformat_f}[main_a]")
+                    if has_audio_censor:
+                        chains.append(f"[0:a]asetpts=PTS-STARTPTS,{aformat_f}[voice_raw]")
+                        chains.append(censor_audio_chain)
+                        chains.append("[voice_censored]anull[main_a]")
+                    else:
+                        chains.append(f"[0:a]asetpts=PTS-STARTPTS,{aformat_f}[main_a]")
                     chains.append(sfx_chain)
                     chains.append(
                         "[main_a][sfx_bed]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[mixed_sfx]"
@@ -1367,13 +1446,27 @@ def render_clip_nvenc(
                     else:
                         audio_map = ["-map", "[mixed_sfx]"]
                 else:
-                    voice_steps = ["asetpts=PTS-STARTPTS", aformat_f]
-                    if ren_cfg.loudnorm_enabled:
-                        voice_steps.append(loudnorm_f)
-                    if limiter_f:
-                        voice_steps.append(limiter_f)
-                    chains.append(f"[0:a]{','.join(voice_steps)}[outa]")
-                    audio_map = ["-map", "[outa]"]
+                    if has_audio_censor:
+                        chains.append(f"[0:a]asetpts=PTS-STARTPTS,{aformat_f}[voice_raw]")
+                        chains.append(censor_audio_chain)
+                        post_steps = []
+                        if ren_cfg.loudnorm_enabled:
+                            post_steps.append(loudnorm_f)
+                        if limiter_f:
+                            post_steps.append(limiter_f)
+                        if post_steps:
+                            chains.append(f"[voice_censored]{','.join(post_steps)}[outa]")
+                        else:
+                            chains.append("[voice_censored]anull[outa]")
+                        audio_map = ["-map", "[outa]"]
+                    else:
+                        voice_steps = ["asetpts=PTS-STARTPTS", aformat_f]
+                        if ren_cfg.loudnorm_enabled:
+                            voice_steps.append(loudnorm_f)
+                        if limiter_f:
+                            voice_steps.append(limiter_f)
+                        chains.append(f"[0:a]{','.join(voice_steps)}[outa]")
+                        audio_map = ["-map", "[outa]"]
 
             fc = ";".join(chains)
             cmd.extend([

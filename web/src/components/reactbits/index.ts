@@ -15,3 +15,7 @@ export {
 } from './SpotlightCard';
 export { default as GlareHover, type GlareHoverProps } from './GlareHover';
 export { default as CountUp, type CountUpProps } from './CountUp';
+export { default as AnimatedContent, type AnimatedContentProps } from './AnimatedContent';
+export { default as BlurText, type BlurTextProps } from './BlurText';
+export { default as DecryptedText, type DecryptedTextProps } from './DecryptedText';
+export { default as TiltedCard, type TiltedCardProps } from './TiltedCard';

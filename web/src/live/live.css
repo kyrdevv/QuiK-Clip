@@ -1,0 +1,254 @@
+@import "../index.css";
+@source "./";
+@source "../components/reactbits";
+
+/* Live Production Dashboard — Obsidian Broadcast Control Room Layer */
+
+:root {
+  --color-ok: #00E5B4;
+  --color-ok-soft: rgba(0, 229, 180, 0.12);
+  --color-ok-border: rgba(0, 229, 180, 0.30);
+  --color-warn: #F5A623;
+  --color-warn-soft: rgba(245, 166, 35, 0.12);
+  --color-warn-border: rgba(245, 166, 35, 0.32);
+  --color-down: #EF4444;
+  --color-down-text: #FCA5A5;
+  --color-down-soft: rgba(239, 68, 68, 0.12);
+  --color-down-border: rgba(239, 68, 68, 0.34);
+}
+
+@keyframes live-beacon {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.42;
+    transform: scale(0.88);
+  }
+}
+
+@keyframes stage-ring-pulse {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(255, 0, 51, 0.4);
+  }
+  50% {
+    box-shadow: 0 0 0 6px rgba(255, 0, 51, 0);
+  }
+}
+
+@keyframes stage-ring-pulse-mcp {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(145, 70, 255, 0.45);
+  }
+  50% {
+    box-shadow: 0 0 0 6px rgba(145, 70, 255, 0);
+  }
+}
+
+@layer components {
+  /* Strict obsidian canvas continuity */
+  .live-shell-bg {
+    background-color: var(--color-bg-base);
+    min-height: 100dvh;
+    position: relative;
+  }
+
+  /* Broadcast frosted header */
+  .live-header-bar {
+    background-color: var(--color-bg-glass);
+    border-bottom: 1px solid var(--color-border-hairline);
+    box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.03);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+  }
+
+  /* Inset control well for inputs, selects, code snippets (darker than card surface) */
+  .live-inset-well {
+    background-color: var(--color-bg-base);
+    border: 1px solid var(--color-border-hairline);
+    transition:
+      border-color var(--duration-fast) var(--ease-out-quart),
+      background-color var(--duration-fast) var(--ease-out-quart);
+  }
+
+  .live-inset-well:focus {
+    border-color: var(--color-border-strong);
+    outline: none;
+  }
+
+  .live-subtle-well {
+    background-color: var(--color-bg-raised);
+  }
+
+  /* Form controls — consistent dark obsidian finish */
+  .studio-input,
+  .studio-select {
+    width: 100%;
+    border-radius: 0.5rem;
+    background-color: var(--color-bg-base);
+    border: 1px solid var(--color-border-hairline);
+    color: var(--color-text-primary);
+    font-size: 0.875rem;
+    line-height: 1.35;
+    padding: 0.5rem 0.75rem;
+    transition:
+      border-color var(--duration-fast) var(--ease-out-quart),
+      background-color var(--duration-fast) var(--ease-out-quart);
+  }
+
+  .studio-input:hover:not(:disabled),
+  .studio-select:hover:not(:disabled) {
+    border-color: var(--color-border-hover);
+  }
+
+  .studio-input:focus,
+  .studio-select:focus {
+    border-color: var(--color-border-strong);
+    outline: none;
+  }
+
+  .studio-input::placeholder {
+    color: var(--color-text-muted);
+  }
+
+  .studio-select option {
+    background-color: var(--color-bg-surface);
+    color: var(--color-text-primary);
+  }
+
+  /* Segmented 3-tab rail */
+  .nav-segmented-rail {
+    background-color: var(--color-bg-base);
+    border: 1px solid var(--color-border-hairline);
+    padding: 0.1875rem;
+    border-radius: 0.625rem;
+  }
+
+  .nav-segmented-btn {
+    transition:
+      background-color var(--duration-fast) var(--ease-out-ui),
+      color var(--duration-fast) var(--ease-out-ui),
+      border-color var(--duration-fast) var(--ease-out-ui),
+      transform var(--duration-press) var(--ease-out-ui);
+  }
+
+  /* Live stream & MCP connection indicator dot */
+  .live-signal-dot {
+    display: inline-block;
+    width: 0.5rem;
+    height: 0.5rem;
+    border-radius: 9999px;
+    flex-shrink: 0;
+    animation: live-beacon 1.9s var(--ease-in-out) infinite;
+  }
+
+  .live-signal-dot-static {
+    display: inline-block;
+    width: 0.5rem;
+    height: 0.5rem;
+    border-radius: 9999px;
+    flex-shrink: 0;
+  }
+
+  /* GPU-composited progress bar track & fill (scaleX only — never animates width) */
+  .pipeline-progress-track {
+    position: relative;
+    height: 0.5rem;
+    width: 100%;
+    overflow: hidden;
+    border-radius: 9999px;
+    background-color: var(--color-bg-base);
+    border: 1px solid var(--color-border-hairline);
+  }
+
+  .pipeline-progress-fill {
+    position: absolute;
+    inset: 0;
+    border-radius: 9999px;
+    transform-origin: left center;
+    will-change: transform;
+    transition: transform 280ms var(--ease-out-quart);
+  }
+
+  /* Score mini-bar (GPU scaleX) */
+  .score-bar-track {
+    position: relative;
+    height: 0.25rem;
+    width: 100%;
+    overflow: hidden;
+    border-radius: 9999px;
+    background-color: rgba(255, 255, 255, 0.08);
+  }
+
+  .score-bar-fill {
+    position: absolute;
+    inset: 0;
+    border-radius: 9999px;
+    transform-origin: left center;
+    transition: transform 240ms var(--ease-out-quart);
+  }
+
+  /* Active pipeline stage node pulse */
+  .stage-node-active-studio {
+    animation: stage-ring-pulse 2.2s var(--ease-in-out) infinite;
+  }
+
+  .stage-node-active-mcp {
+    animation: stage-ring-pulse-mcp 2.2s var(--ease-in-out) infinite;
+  }
+
+  /* Subtle dark scrollbars for queue / recordings lists */
+  .live-scroll {
+    scrollbar-width: thin;
+    scrollbar-color: var(--color-border-strong) transparent;
+  }
+
+  .live-scroll::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  .live-scroll::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .live-scroll::-webkit-scrollbar-thumb {
+    background-color: var(--color-border-strong);
+    border-radius: 9999px;
+  }
+
+  /* 9:16 Demo Poster synthetic broadcast monitor surface when no real cover image exists */
+  .clip-poster-fallback {
+    background-color: #0e0c14;
+    background-image:
+      linear-gradient(155deg, rgba(255, 0, 51, 0.14) 0%, rgba(17, 15, 22, 0.2) 48%, rgba(145, 70, 255, 0.16) 100%),
+      radial-gradient(circle at 1px 1px, rgba(255, 255, 255, 0.06) 1px, transparent 0);
+    background-size: 100% 100%, 16px 16px;
+  }
+
+  /* Broadcast safe-zone HUD overlay stripes */
+  .safe-zone-danger {
+    background-image: repeating-linear-gradient(
+      -45deg,
+      rgba(255, 0, 51, 0.18),
+      rgba(255, 0, 51, 0.18) 6px,
+      rgba(255, 0, 51, 0.06) 6px,
+      rgba(255, 0, 51, 0.06) 12px
+    );
+    border-color: rgba(255, 77, 109, 0.55);
+  }
+
+  .safe-zone-safe-box {
+    border: 1px dashed rgba(0, 229, 180, 0.78);
+    box-shadow: inset 0 0 0 1px rgba(0, 229, 180, 0.18);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .live-signal-dot,
+  .stage-node-active-studio,
+  .stage-node-active-mcp {
+    animation: none !important;
+  }
+}

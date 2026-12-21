@@ -18,6 +18,7 @@ node_modules/
 # Runtime artifacts, models, and local config
 input/
 Output/
+output/
 work/
 models/
 config.json
