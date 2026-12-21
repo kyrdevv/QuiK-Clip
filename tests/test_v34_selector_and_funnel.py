@@ -368,7 +368,7 @@ def test_two_stage_funnel_dmca_gate_rerank_zero_dupes_and_meta_vod_timestamps(
 
     cfg = Config(
         detection=DetectionConfig(min_duration_sec=18.0, max_duration_sec=45.0, clip_len_sec=30.0),
-        asr=AsrConfig(enabled=True),
+        asr=AsrConfig(enabled=True, probe_model="same"),
         captions=CaptionsConfig(enabled=False),
         reframe=ReframeConfig(default_mode="blur"),
         bg_music=BgMusicConfig(enabled=True, track_dir=str(tmp_path / "empty_music_dir")),
