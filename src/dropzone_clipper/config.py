@@ -11,6 +11,7 @@ from typing import Any
 
 from .campaigns import VALID_WATERMARK_POSITIONS
 from .paths import get_data_root, resolve_model_path
+from .renderers import VALID_CODECS, VALID_RENDERER_PROFILES, parse_gpu_devices
 
 DEFAULT_ROOT_DIR = get_data_root()
 
@@ -307,8 +308,11 @@ class RenderConfig:
     width: int = 1080
     height: int = 1920
     fps: int = 30
+    codec: str = "h264"
     encoder: str = "auto"
     fallback_encoder: str = "libx264"
+    renderer_profile: str = "auto"
+    gpu_devices: tuple[int, ...] = ()
     cq: int = 25
     nvenc_preset: str = "p4"
     nvenc_tune: str = "hq"
@@ -683,12 +687,37 @@ def _config_from_dict(data: dict[str, Any], root_dir: Path) -> Config:
         margin_x=raw_wm_mx,
         margin_y=raw_wm_my,
     )
+    raw_codec = ren_d.get("codec", "h264")
+    if raw_codec is None:
+        raw_codec = "h264"
+    if not isinstance(raw_codec, str):
+        raise ValueError("Invalid render.codec: must be a string")
+    render_codec = raw_codec.strip().lower() or "h264"
+    if render_codec not in VALID_CODECS:
+        raise ValueError(f"Invalid render.codec {render_codec!r}. Must be one of {VALID_CODECS}")
+
+    raw_profile = ren_d.get("renderer_profile", "auto")
+    if raw_profile is None:
+        raw_profile = "auto"
+    if not isinstance(raw_profile, str):
+        raise ValueError("Invalid render.renderer_profile: must be a string")
+    renderer_profile = raw_profile.strip().lower() or "auto"
+    if renderer_profile not in VALID_RENDERER_PROFILES:
+        raise ValueError(
+            f"Invalid render.renderer_profile {renderer_profile!r}. Must be one of {VALID_RENDERER_PROFILES}"
+        )
+
+    gpu_devices = parse_gpu_devices(ren_d.get("gpu_devices"))
+
     render = RenderConfig(
         width=int(ren_d.get("width", 1080)),
         height=int(ren_d.get("height", 1920)),
         fps=int(ren_d.get("fps", 30)),
+        codec=render_codec,
         encoder=str(ren_d.get("encoder", "auto")),
         fallback_encoder=str(ren_d.get("fallback_encoder", "libx264")),
+        renderer_profile=renderer_profile,
+        gpu_devices=gpu_devices,
         cq=int(ren_d.get("cq", 25)),
         nvenc_preset=str(ren_d.get("nvenc_preset", "p4")),
         nvenc_tune=str(ren_d.get("nvenc_tune", "hq")),
@@ -979,8 +1008,11 @@ def config_to_dict(cfg: Config) -> dict[str, Any]:
             "width": cfg.render.width,
             "height": cfg.render.height,
             "fps": cfg.render.fps,
+            "codec": cfg.render.codec,
             "encoder": cfg.render.encoder,
             "fallback_encoder": cfg.render.fallback_encoder,
+            "renderer_profile": cfg.render.renderer_profile,
+            "gpu_devices": list(cfg.render.gpu_devices),
             "cq": cfg.render.cq,
             "nvenc_preset": cfg.render.nvenc_preset,
             "nvenc_tune": cfg.render.nvenc_tune,

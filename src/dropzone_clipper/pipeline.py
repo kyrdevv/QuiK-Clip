@@ -62,6 +62,12 @@ from .render import (
     write_ass_captions,
     write_clip_metadata,
 )
+from .renderers import (
+    cap_render_workers,
+    detect_nvidia_gpus,
+    probe_renderer_summary,
+    select_render_gpus,
+)
 from .selector import (
     _compute_score_breakdown,
     apply_virality_highlights,
@@ -487,6 +493,7 @@ def check_environment(config: Config | None = None) -> dict[str, Any]:
             "scenedetect": scenedetect.__version__,
             "ultralytics": ultralytics.__version__,
             "hardware": probe_hardware_summary(),
+            "renderers": probe_renderer_summary(),
             "tools": tools,
         }
     except Exception as exc:  # noqa: BLE001
@@ -1118,6 +1125,7 @@ def _render_one_clip(
     campaign: str = "",
     meta_start: float | None = None,
     meta_end: float | None = None,
+    gpu_index: int | None = None,
 ) -> dict[str, Any]:
     meta = probe_video(video_path)
     dur = max(0.5, round(clip_end - clip_start, 3))
@@ -1484,6 +1492,7 @@ def _render_one_clip(
             }
         if on_render_start is not None:
             on_render_start()
+        gpu_kwargs: dict[str, Any] = {"gpu_index": gpu_index} if gpu_index is not None else {}
         render_clip_nvenc(
             video_path=video_path,
             start=clip_start,
@@ -1509,6 +1518,7 @@ def _render_one_clip(
             watermark=_resolve_render_watermark(config),
             **dynamic_kwargs,
             **sfx_kwargs,
+            **gpu_kwargs,
         )
         if config.captions.enabled and config.captions.export_srt:
             srt_path = write_srt_captions(
@@ -1856,6 +1866,8 @@ def render_segment(
                 )
 
         out_mp4 = odir / f"{video_path.stem}_{int(start)}_{int(end)}s.mp4"
+        seg_gpus = select_render_gpus(cfg.render.gpu_devices)
+        seg_gpu_kwargs: dict[str, Any] = {"gpu_index": seg_gpus[0]} if seg_gpus else {}
         res = _render_one_clip(
             video_path=video_path,
             clip_start=rel_start,
@@ -1878,6 +1890,7 @@ def render_segment(
             campaign=campaign_name,
             meta_start=eff_start,
             meta_end=end,
+            **seg_gpu_kwargs,
         )
         res["start"] = eff_start
         res["end"] = end
@@ -2751,7 +2764,14 @@ def run_pipeline(
 
         render_t0 = time.monotonic()
         total_cands = max(1, len(candidates))
-        eff_workers = max(1, min(4, int(cfg.render.render_workers)))
+        detected_gpus = detect_nvidia_gpus()
+        selected_gpu_indices = select_render_gpus(cfg.render.gpu_devices, gpus=detected_gpus)
+        budget_gpus = [g for g in detected_gpus if g.index in selected_gpu_indices] if selected_gpu_indices else detected_gpus
+        eff_workers = cap_render_workers(
+            cfg.render.render_workers,
+            gpus=budget_gpus,
+            encoder=cfg.render.encoder,
+        )
 
         def _process_candidate(
             idx: int,
@@ -2759,6 +2779,7 @@ def run_pipeline(
             *,
             yolo_lock: threading.Lock | None = None,
             on_render_start: Callable[[], None] | None = None,
+            gpu_index: int | None = None,
         ) -> tuple[str, Any]:
             if cancel_check is not None and cancel_check():
                 return ("cancelled", None)
@@ -2940,6 +2961,8 @@ def run_pipeline(
                     extra_kwargs["yolo_lock"] = yolo_lock
                 if on_render_start is not None:
                     extra_kwargs["on_render_start"] = on_render_start
+                if gpu_index is not None:
+                    extra_kwargs["gpu_index"] = gpu_index
                 item = _render_one_clip(
                     video_path=render_src,
                     clip_start=r_start,
@@ -3010,6 +3033,11 @@ def run_pipeline(
                     }
                 _report("reframing", round(0.45 + 0.45 * ((idx - 1) / total_cands), 3))
                 render_mid_pct = round(0.45 + 0.45 * ((idx - 0.5) / total_cands), 3)
+                clip_gpu_idx = (
+                    selected_gpu_indices[(idx - 1) % len(selected_gpu_indices)]
+                    if selected_gpu_indices
+                    else None
+                )
                 status_tag, payload = _process_candidate(
                     idx,
                     cand,
@@ -3018,6 +3046,7 @@ def run_pipeline(
                         if progress_cb is not None
                         else None
                     ),
+                    gpu_index=clip_gpu_idx,
                 )
                 if status_tag == "cancelled":
                     return {
@@ -3063,11 +3092,17 @@ def run_pipeline(
 
             def _run_worker(idx: int, cand: Any) -> tuple[int, str, Any]:
                 nonlocal completed_count, rendering_started
+                clip_gpu_idx = (
+                    selected_gpu_indices[(idx - 1) % len(selected_gpu_indices)]
+                    if selected_gpu_indices
+                    else None
+                )
                 status_tag, payload = _process_candidate(
                     idx,
                     cand,
                     yolo_lock=yolo_lock,
                     on_render_start=_mark_rendering_started if progress_cb is not None else None,
+                    gpu_index=clip_gpu_idx,
                 )
                 if status_tag == "ok":
                     item, out_mp4, cand_vir, cand_badge = payload

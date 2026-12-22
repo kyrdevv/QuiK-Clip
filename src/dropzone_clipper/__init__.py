@@ -21,6 +21,7 @@ from .pipeline import (
 )
 from .publish_kit import build_publish_kit
 from .queue import JobQueue
+from .renderers import VALID_CODECS, VALID_RENDERER_PROFILES, parse_gpu_devices
 from .signals import download_twitch_chat, extract_twitch_vod_id
 
 ROOT_DIR = DEFAULT_ROOT_DIR
@@ -74,6 +75,16 @@ def cmd_check(as_json: bool = False, config_path: str | None = None) -> None:
     print(f"torch={res['torch']} cuda={res['cuda']}")
     if res.get("gpu"):
         print(f"gpu={res['gpu']}")
+    ren_info = res.get("renderers")
+    if isinstance(ren_info, dict) and ren_info.get("gpu_count", 0) > 0:
+        codecs_txt = ",".join(ren_info.get("supported_codecs") or [])
+        print(
+            f"renderers=tier:{ren_info.get('primary_tier', 'none')} "
+            f"nvenc_gen:{ren_info.get('nvenc_gen', 0)} "
+            f"engines:{ren_info.get('nvenc_engines', 0)} "
+            f"codecs:{codecs_txt} "
+            f"gpus:{ren_info.get('gpu_count', 0)}"
+        )
     print(f"ctranslate2_cuda_devices={res['ctranslate2_cuda_devices']}")
     print(f"scenedetect={res['scenedetect']}")
     print(f"ultralytics={res['ultralytics']}")
@@ -103,6 +114,12 @@ def build_cli_overrides(args: argparse.Namespace) -> dict[str, Any]:
         overrides.setdefault("asr", {})["ocr_vocab"] = False
     if getattr(args, "fps", None) is not None:
         overrides.setdefault("render", {})["fps"] = int(args.fps)
+    if getattr(args, "codec", None) is not None:
+        overrides.setdefault("render", {})["codec"] = str(args.codec).strip().lower()
+    if getattr(args, "renderer_profile", None) is not None:
+        overrides.setdefault("render", {})["renderer_profile"] = str(args.renderer_profile).strip().lower()
+    if getattr(args, "gpu_devices", None) is not None:
+        overrides.setdefault("render", {})["gpu_devices"] = list(parse_gpu_devices(args.gpu_devices))
     if getattr(args, "caption_style", None) is not None:
         overrides.setdefault("captions", {})["preset"] = args.caption_style
     if getattr(args, "safe_zone", None):
@@ -569,6 +586,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--len", type=float, default=None, help="Target clip length in seconds")
     p_run.add_argument("--top", type=int, default=None, help="Max clips to generate (0 = unlimited viral moments; default from config)")
     p_run.add_argument("--fps", type=int, default=None, help="Output constant frame rate")
+    p_run.add_argument(
+        "--codec",
+        choices=list(VALID_CODECS),
+        default=None,
+        help="Target output video codec ('h264', 'hevc', or 'av1')",
+    )
+    p_run.add_argument(
+        "--renderer-profile",
+        choices=list(VALID_RENDERER_PROFILES),
+        default=None,
+        help="GPU renderer tuning profile ('auto', 'balanced', 'quality', 'speed', 'legacy')",
+    )
+    p_run.add_argument(
+        "--gpu-devices",
+        default=None,
+        help="NVENC GPU device indices ('auto' or comma-separated indices like '0,1')",
+    )
     p_run.add_argument("--whisper", default=None, help="faster-whisper model size")
     p_run.add_argument("--hotwords", default=None, help="Comma-separated ASR glossary terms (e.g. 'IShowFlip,IShowSpeed')")
     p_run.add_argument("--no-ocr-vocab", action="store_true", help="Disable on-screen OCR vocabulary harvesting for ASR")
@@ -701,6 +735,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="Audio profanity censor mode ('none', 'mute', or 'bleep')",
     )
     p_watch.add_argument("--workers", type=int, default=None, help="Parallel clip render workers (1-4)")
+    p_watch.add_argument(
+        "--codec",
+        choices=list(VALID_CODECS),
+        default=None,
+        help="Target output video codec ('h264', 'hevc', or 'av1')",
+    )
+    p_watch.add_argument(
+        "--renderer-profile",
+        choices=list(VALID_RENDERER_PROFILES),
+        default=None,
+        help="GPU renderer tuning profile ('auto', 'balanced', 'quality', 'speed', 'legacy')",
+    )
+    p_watch.add_argument(
+        "--gpu-devices",
+        default=None,
+        help="NVENC GPU device indices ('auto' or comma-separated indices like '0,1')",
+    )
     p_watch.add_argument("--no-kits", action="store_true", help="Skip generating Publish Kits")
     p_watch.add_argument("--poll", type=float, default=2.0, help="Folder polling interval in seconds")
     p_watch.add_argument("--settle", type=float, default=1.5, help="File size settle wait in seconds")

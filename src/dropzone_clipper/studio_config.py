@@ -14,6 +14,13 @@ from urllib.parse import urlparse
 from .config import Config, apply_overrides, config_to_dict
 from .paths import _atomic_write_bytes
 from .render import CAPTION_PRESETS, SAFE_ZONE_PROFILES
+from .renderers import (
+    VALID_CODECS,
+    VALID_ENCODERS,
+    VALID_FALLBACK_ENCODERS,
+    VALID_RENDERER_PROFILES,
+    parse_gpu_devices,
+)
 
 KNOWN_CONFIG_SECTIONS: frozenset[str] = frozenset({
     "detection",
@@ -188,6 +195,24 @@ def _validate_sanitized_updates(sanitized: dict[str, Any]) -> None:
             _require_int(ren["height"], "render.height", 240, 4320, even=True)
         if "fps" in ren:
             _require_finite_float(ren["fps"], "render.fps", 1.0, 240.0)
+        if "codec" in ren:
+            ren["codec"] = _require_choice(ren["codec"], "render.codec", VALID_CODECS)
+        if "encoder" in ren:
+            ren["encoder"] = _require_choice(ren["encoder"], "render.encoder", VALID_ENCODERS)
+        if "fallback_encoder" in ren:
+            ren["fallback_encoder"] = _require_choice(
+                ren["fallback_encoder"],
+                "render.fallback_encoder",
+                VALID_FALLBACK_ENCODERS,
+            )
+        if "renderer_profile" in ren:
+            ren["renderer_profile"] = _require_choice(
+                ren["renderer_profile"],
+                "render.renderer_profile",
+                VALID_RENDERER_PROFILES,
+            )
+        if "gpu_devices" in ren:
+            ren["gpu_devices"] = list(parse_gpu_devices(ren["gpu_devices"]))
         if "cq" in ren:
             _require_int(ren["cq"], "render.cq", 0, 51)
         if "audio_sample_rate" in ren:

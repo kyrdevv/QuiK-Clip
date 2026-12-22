@@ -25,6 +25,21 @@ from .config import (
 )
 from .hw import detect_best_encoder, detect_encoder_chain, find_vaapi_device
 from .paths import resolve_catalog_path, resolve_fonts_dir, resolve_hyperframes_bin
+from .renderers import (
+    SDR_BT709_SETPARAMS,
+    EncoderCapabilities,
+    NvidiaGpuInfo,
+    _gpu_for_index,
+    build_encoder_args,
+    codec_output_args,
+    detect_nvidia_gpus,
+    probe_encoder_capabilities,
+    resolve_encoder_chain,
+)
+
+_ORIG_SUBPROCESS_POPEN = subprocess.Popen
+_ORIG_PROBE_ENCODER_CAPABILITIES = probe_encoder_capabilities
+_ORIG_DETECT_NVIDIA_GPUS = detect_nvidia_gpus
 from .sfx import build_sfx_filter_chain
 from .signals import WordTiming, has_audio_stream, merge_subwords, probe_video
 
@@ -902,52 +917,23 @@ def write_clip_metadata(
     return meta_path
 
 
-def _encoder_args(encoder: str, cq: int | None, render_cfg: RenderConfig | None = None) -> list[str]:
-    r = render_cfg or RenderConfig()
-    eff_cq = int(cq) if cq is not None else r.cq
-    if encoder == "h264_nvenc":
-        return [
-            "-c:v", "h264_nvenc", "-preset", r.nvenc_preset, "-tune", r.nvenc_tune,
-            "-rc", "vbr", "-cq", str(eff_cq), "-b:v", "0",
-            "-maxrate", r.maxrate, "-bufsize", r.bufsize,
-            "-rc-lookahead", "32", "-spatial-aq", "1", "-temporal-aq", "1", "-aq-strength", "8",
-            "-pix_fmt", "yuv420p",
-        ]
-    if encoder == "h264_videotoolbox":
-        q_v = max(25, min(95, int(round(100 - eff_cq * 1.5))))
-        return [
-            "-c:v", "h264_videotoolbox",
-            "-q:v", str(q_v),
-            "-allow_sw", "1",
-            "-realtime", "0",
-            "-pix_fmt", "yuv420p",
-        ]
-    if encoder == "h264_amf":
-        return [
-            "-c:v", "h264_amf",
-            "-quality", "quality",
-            "-rc", "cqp",
-            "-qp_i", str(eff_cq),
-            "-qp_p", str(eff_cq),
-            "-pix_fmt", "yuv420p",
-        ]
-    if encoder == "h264_qsv":
-        return [
-            "-c:v", "h264_qsv",
-            "-global_quality", str(eff_cq),
-            "-pix_fmt", "yuv420p",
-        ]
-    if encoder == "h264_vaapi":
-        return [
-            "-c:v", "h264_vaapi",
-            "-qp", str(eff_cq),
-        ]
-    return [
-        "-c:v", encoder,
-        "-preset", r.x264_preset,
-        "-crf", str(eff_cq),
-        "-pix_fmt", "yuv420p",
-    ]
+def _encoder_args(
+    encoder: str,
+    cq: int | None,
+    render_cfg: RenderConfig | None = None,
+    *,
+    gpu_index: int | None = None,
+    gpu_info: NvidiaGpuInfo | None = None,
+    caps: EncoderCapabilities | None = None,
+) -> list[str]:
+    return build_encoder_args(
+        encoder,
+        cq,
+        render_cfg,
+        gpu_index=gpu_index,
+        gpu_info=gpu_info,
+        caps=caps,
+    )
 
 
 _HDR_TRANSFERS = {"smpte2084", "arib-std-b67"}
@@ -1052,6 +1038,7 @@ def render_clip_nvenc(
     censor_audio_mode: str = "none",
     censor_bleep_hz: int = 1000,
     watermark: WatermarkConfig | WatermarkSpec | None = None,
+    gpu_index: int | None = None,
 ) -> Path:
     """Single-pass FFmpeg render with encoder-chain fallback, static PNG PiP or legacy cutout, HDR->SDR tonemap, 2-pass loudnorm, limiter, and auto-ducked BG music."""
     if cancel_check is not None and cancel_check():
@@ -1192,7 +1179,7 @@ def render_clip_nvenc(
 
     def _run_with_encoder(encoder: str) -> None:
         cmd = ["ffmpeg", "-y"]
-        if encoder == "h264_vaapi":
+        if encoder.endswith("_vaapi"):
             cmd.extend(["-vaapi_device", find_vaapi_device() or "/dev/dri/renderD128"])
         cmd.extend([
             "-ss", f"{start:.3f}",
@@ -1313,8 +1300,22 @@ def render_clip_nvenc(
                 final_v = "[outv]"
             else:
                 final_v = cur_label
-            if encoder == "h264_vaapi":
-                chains[-1] = chains[-1][: -len(final_v)] + f",format=nv12,hwupload{final_v}"
+            post_v_steps: list[str] = []
+            if not is_hdr:
+                post_v_steps.append(SDR_BT709_SETPARAMS)
+            if encoder.endswith("_vaapi"):
+                post_v_steps.append("format=nv12,hwupload")
+            if post_v_steps:
+                if chains[-1].endswith(final_v):
+                    chains[-1] = (
+                        chains[-1][: -len(final_v)]
+                        + ","
+                        + ",".join(post_v_steps)
+                        + final_v
+                    )
+                else:
+                    chains.append(f"{final_v}{','.join(post_v_steps)}[outv_final]")
+                    final_v = "[outv_final]"
 
             audio_map: list[str] = []
             if has_bg and bg_cfg is not None:
@@ -1477,7 +1478,9 @@ def render_clip_nvenc(
             ])
         else:
             vf = f"{pre_v},{layout_filter}{ass_filter}"
-            if encoder == "h264_vaapi":
+            if not is_hdr:
+                vf += f",{SDR_BT709_SETPARAMS}"
+            if encoder.endswith("_vaapi"):
                 vf += ",format=nv12,hwupload"
             cmd.extend([
                 "-t", f"{duration:.3f}",
@@ -1491,15 +1494,34 @@ def render_clip_nvenc(
                     af_steps.append(limiter_f)
                 cmd.extend(["-af", ",".join(af_steps)])
 
-        cmd.extend(_encoder_args(encoder, eff_cq, ren_cfg))
-        cmd.extend([
-            "-g", str(eff_fps * 2),
-            "-profile:v", "high",
-            "-colorspace", "bt709",
-            "-color_primaries", "bt709",
-            "-color_trc", "bt709",
-            "-color_range", "tv",
-        ])
+        eff_gpu_idx = gpu_index if encoder.endswith("_nvenc") else None
+        popen_patched = subprocess.Popen is not _ORIG_SUBPROCESS_POPEN
+        if encoder.endswith("_nvenc"):
+            if (
+                probe_encoder_capabilities is not _ORIG_PROBE_ENCODER_CAPABILITIES
+                or not popen_patched
+            ):
+                caps = probe_encoder_capabilities(encoder, eff_gpu_idx)
+            else:
+                caps = None
+            if detect_nvidia_gpus is not _ORIG_DETECT_NVIDIA_GPUS or not popen_patched:
+                gpu_info = _gpu_for_index(detect_nvidia_gpus(), eff_gpu_idx)
+            else:
+                gpu_info = None
+        else:
+            caps = None
+            gpu_info = None
+        cmd.extend(
+            _encoder_args(
+                encoder,
+                eff_cq,
+                ren_cfg,
+                gpu_index=eff_gpu_idx,
+                gpu_info=gpu_info,
+                caps=caps,
+            )
+        )
+        cmd.extend(codec_output_args(encoder, eff_fps))
         if src_has_audio or has_bg or has_sfx:
             cmd.extend(["-c:a", "aac", "-ar", str(ren_cfg.audio_sample_rate), "-b:a", ren_cfg.audio_bitrate])
         cmd.extend([
@@ -1518,12 +1540,12 @@ def render_clip_nvenc(
         if proc.returncode != 0:
             raise subprocess.CalledProcessError(proc.returncode, cmd, output="", stderr=stderr_out)
 
-    if ren_cfg.encoder == "auto":
-        encoder_chain = detect_encoder_chain("auto", ren_cfg.fallback_encoder)
-    else:
-        encoder_chain = [ren_cfg.encoder]
-        if ren_cfg.fallback_encoder and ren_cfg.fallback_encoder != ren_cfg.encoder:
-            encoder_chain.append(ren_cfg.fallback_encoder)
+    encoder_chain = resolve_encoder_chain(
+        codec=ren_cfg.codec,
+        preferred=ren_cfg.encoder,
+        fallback=ren_cfg.fallback_encoder,
+        gpu_index=gpu_index,
+    )
 
     for idx, enc in enumerate(encoder_chain):
         if cancel_check is not None and cancel_check():

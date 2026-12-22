@@ -148,8 +148,27 @@ def _probe_encoder_works(encoder: str) -> bool:
 
 _ORIG_TORCH_CUDA_AVAILABLE = _torch_cuda_available
 _ORIG_CT2_CUDA_AVAILABLE = _ctranslate2_cuda_available
+_ORIG_HAS_NVIDIA_GPU = _has_nvidia_gpu
 _ORIG_DETECT_AVAILABLE_ENCODERS = detect_available_encoders
 _ORIG_PROBE_ENCODER_WORKS = _probe_encoder_works
+
+
+def detect_available_video_encoders(ffmpeg_bin: str = "ffmpeg") -> tuple[str, ...]:
+    """Query FFmpeg for supported H.264, HEVC, and AV1 video encoders."""
+    from .renderers import detect_available_video_encoders as _detect_video_encs
+
+    return _detect_video_encs(ffmpeg_bin)
+
+
+def _has_nvenc_capable_nvidia_gpu() -> bool:
+    if _has_nvidia_gpu is not _ORIG_HAS_NVIDIA_GPU:
+        return _has_nvidia_gpu()
+    from .renderers import detect_nvidia_gpus
+
+    gpus = detect_nvidia_gpus()
+    if gpus:
+        return any(g.nvenc_engines > 0 for g in gpus)
+    return _has_nvidia_gpu()
 
 
 def _should_probe_encoders(probe: bool | None) -> bool:
@@ -176,7 +195,7 @@ def detect_encoder_chain(
 
     available = set(detect_available_encoders())
     candidates: list[str] = []
-    if "h264_nvenc" in available and _has_nvidia_gpu():
+    if "h264_nvenc" in available and _has_nvenc_capable_nvidia_gpu():
         candidates.append("h264_nvenc")
     if "h264_videotoolbox" in available and sys.platform == "darwin":
         candidates.append("h264_videotoolbox")

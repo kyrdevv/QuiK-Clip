@@ -482,6 +482,7 @@ def build_system_status(
 
     tools_map = env.get("tools") if isinstance(env.get("tools"), dict) else {}
     hw_map = env.get("hardware") if isinstance(env.get("hardware"), dict) else {}
+    ren_map = env.get("renderers") if isinstance(env.get("renderers"), dict) else {}
     models_map = env.get("models") if isinstance(env.get("models"), dict) else {}
 
     # --- Category: services (4) ---
@@ -550,9 +551,30 @@ def build_system_status(
     gpu_name = env.get("gpu")
     torch_ver = str(env.get("torch") or "")
     torch_dev = str(hw_map.get("torch_device") or ("cuda" if cuda_ok else "cpu"))
+    ren_gpus = list(ren_map.get("gpus") or []) if isinstance(ren_map.get("gpus"), list) else []
+    gpu_count = int(ren_map.get("gpu_count") or len(ren_gpus))
+    primary_tier = str(ren_map.get("primary_tier") or "none")
+    driver_version = str(ren_map.get("driver_version") or "")
+    primary_gpu = next(
+        (g for g in ren_gpus if isinstance(g, dict) and int(g.get("nvenc_engines") or 0) > 0),
+        ren_gpus[0] if ren_gpus and isinstance(ren_gpus[0], dict) else None,
+    )
     if cuda_ok:
         gpu_status = "ok"
-        gpu_summary = f"{gpu_name or 'CUDA GPU'} (PyTorch {torch_ver})" if torch_ver else f"{gpu_name or 'CUDA GPU'}"
+        if primary_gpu is not None:
+            p_name = str(primary_gpu.get("name") or gpu_name or "CUDA GPU")
+            p_arch = str(primary_gpu.get("architecture") or "").replace("_", " ").title()
+            p_vram = int(primary_gpu.get("vram_mb") or 0)
+            parts = [p_name]
+            if p_arch and p_arch.lower() != "unknown":
+                parts.append(p_arch)
+            if p_vram > 0:
+                parts.append(f"{p_vram / 1024:.0f} GB" if p_vram >= 1024 else f"{p_vram} MB")
+            if gpu_count > 1:
+                parts.append(f"+{gpu_count - 1} more")
+            gpu_summary = " · ".join(parts)
+        else:
+            gpu_summary = f"{gpu_name or 'CUDA GPU'} (PyTorch {torch_ver})" if torch_ver else f"{gpu_name or 'CUDA GPU'}"
         gpu_hint = ""
     elif torch_dev == "mps":
         gpu_status = "ok"
@@ -574,14 +596,30 @@ def build_system_status(
             "gpu": gpu_name,
             "torch": torch_ver,
             "torch_device": torch_dev,
+            "gpus": ren_gpus,
+            "gpu_count": gpu_count,
+            "primary_tier": primary_tier,
+            "driver_version": driver_version,
         },
     )
 
     best_encoder = str(hw_map.get("best_encoder") or "libx264")
     avail_encoders = list(hw_map.get("available_encoders") or [])
+    nvenc_gen = int(ren_map.get("nvenc_gen") or 0)
+    nvenc_engines = int(ren_map.get("nvenc_engines") or 0)
+    supported_codecs = (
+        [str(c) for c in ren_map.get("supported_codecs", [])]
+        if isinstance(ren_map.get("supported_codecs"), list)
+        else []
+    )
+    recommended_max_workers = int(ren_map.get("recommended_max_workers") or 2)
     if best_encoder and best_encoder != "libx264":
         enc_status = "ok"
-        enc_summary = f"Hardware accelerated ({best_encoder})"
+        if nvenc_gen > 0:
+            codec_lbl = "/".join(c.upper() for c in supported_codecs) if supported_codecs else "H264"
+            enc_summary = f"NVENC Gen {nvenc_gen} ({best_encoder} · {codec_lbl})"
+        else:
+            enc_summary = f"Hardware accelerated ({best_encoder})"
         enc_hint = ""
     else:
         enc_status = "degraded"
@@ -597,7 +635,15 @@ def build_system_status(
         detail={
             "best_encoder": best_encoder,
             "configured_encoder": cfg.render.encoder,
+            "configured_codec": cfg.render.codec,
+            "configured_profile": cfg.render.renderer_profile,
+            "configured_gpu_devices": list(cfg.render.gpu_devices),
             "available_encoders": avail_encoders,
+            "nvenc_gen": nvenc_gen,
+            "nvenc_engines": nvenc_engines,
+            "supported_codecs": supported_codecs,
+            "recommended_max_workers": recommended_max_workers,
+            "gpus": ren_gpus,
         },
     )
 

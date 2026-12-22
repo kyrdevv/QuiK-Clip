@@ -58,6 +58,73 @@ function parseHashtags(raw: string): string[] {
     .filter(Boolean);
 }
 
+interface GpuDevicesParseResult {
+  valid: boolean;
+  devices: number[];
+  invalidTokens: string[];
+  error: string | null;
+}
+
+function validateGpuDevices(raw: string): GpuDevicesParseResult {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'auto') {
+    return { valid: true, devices: [], invalidTokens: [], error: null };
+  }
+  const seen = new Set<number>();
+  const devices: number[] = [];
+  const invalidTokens: string[] = [];
+  for (const part of trimmed.split(/[\s,]+/)) {
+    if (!part) continue;
+    if (!/^\d+$/.test(part)) {
+      invalidTokens.push(part);
+      continue;
+    }
+    const idx = Number.parseInt(part, 10);
+    if (Number.isInteger(idx) && idx >= 0) {
+      if (!seen.has(idx)) {
+        seen.add(idx);
+        devices.push(idx);
+      }
+    } else {
+      invalidTokens.push(part);
+    }
+  }
+  if (invalidTokens.length > 0) {
+    return {
+      valid: false,
+      devices: [],
+      invalidTokens,
+      error: `Invalid GPU index (${invalidTokens.join(', ')}). Use "auto" or non-negative integers like "0, 1".`,
+    };
+  }
+  return { valid: true, devices, invalidTokens: [], error: null };
+}
+
+function parseGpuDevicesValue(val: unknown): number[] {
+  if (Array.isArray(val)) {
+    const seen = new Set<number>();
+    const indices: number[] = [];
+    for (const item of val) {
+      const idx = typeof item === 'number' ? item : Number.parseInt(String(item), 10);
+      if (Number.isInteger(idx) && idx >= 0 && !seen.has(idx)) {
+        seen.add(idx);
+        indices.push(idx);
+      }
+    }
+    return indices;
+  }
+  if (typeof val === 'string') {
+    const parsed = validateGpuDevices(val);
+    return parsed.valid ? parsed.devices : [];
+  }
+  return [];
+}
+
+function formatGpuDevices(cfg: ConfigRecord): string {
+  const list = parseGpuDevicesValue(cfg.render?.gpu_devices);
+  return list.length > 0 ? list.join(', ') : 'auto';
+}
+
 function getBool(cfg: ConfigRecord, section: string, key: string, fallback = false): boolean {
   const val = cfg[section]?.[key];
   if (typeof val === 'boolean') return val;
@@ -105,6 +172,7 @@ export default function SettingsStatusView({ demoMode }: SettingsStatusViewProps
   const [baseConfig, setBaseConfig] = useState<ConfigRecord>({});
   const [draftConfig, setDraftConfig] = useState<ConfigRecord>({});
   const [hashtagsText, setHashtagsText] = useState<string>('');
+  const [gpuDevicesText, setGpuDevicesText] = useState<string>('auto');
   const [createMissingDirs, setCreateMissingDirs] = useState<boolean>(true);
 
   const [loading, setLoading] = useState<boolean>(true);
@@ -121,6 +189,7 @@ export default function SettingsStatusView({ demoMode }: SettingsStatusViewProps
       setBaseConfig(deepClone(DEMO_CONFIG_RESPONSE.config));
       setDraftConfig(deepClone(DEMO_CONFIG_RESPONSE.config));
       setHashtagsText(getStringList(DEMO_CONFIG_RESPONSE.config, 'render', 'default_hashtags'));
+      setGpuDevicesText(formatGpuDevices(DEMO_CONFIG_RESPONSE.config));
       setLoading(false);
       setLoadError(null);
       return;
@@ -139,6 +208,7 @@ export default function SettingsStatusView({ demoMode }: SettingsStatusViewProps
       setBaseConfig(deepClone(loaded));
       setDraftConfig(deepClone(loaded));
       setHashtagsText(getStringList(loaded, 'render', 'default_hashtags'));
+      setGpuDevicesText(formatGpuDevices(loaded));
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Unable to load config.json');
     } finally {
@@ -182,39 +252,70 @@ export default function SettingsStatusView({ demoMode }: SettingsStatusViewProps
     []
   );
 
+  const gpuDevicesValidation = useMemo(
+    () => validateGpuDevices(gpuDevicesText),
+    [gpuDevicesText]
+  );
+
   const unsavedCount = useMemo(() => {
+    const parsedGpuDevices = gpuDevicesValidation.devices;
+    const hasBaseGpuDevices = baseConfig.render?.gpu_devices !== undefined;
+    const baseGpuDevices = parseGpuDevicesValue(baseConfig.render?.gpu_devices);
+    const gpuChanged =
+      !gpuDevicesValidation.valid ||
+      JSON.stringify(parsedGpuDevices) !== JSON.stringify(baseGpuDevices);
+    const effectiveRender: Record<string, unknown> = {
+      ...(draftConfig.render ?? {}),
+      default_hashtags: parseHashtags(hashtagsText),
+    };
+    if (
+      gpuDevicesValidation.valid &&
+      (hasBaseGpuDevices || gpuChanged || draftConfig.render?.gpu_devices !== undefined)
+    ) {
+      effectiveRender.gpu_devices = parsedGpuDevices;
+    }
     const effectiveDraft: ConfigRecord = {
       ...draftConfig,
-      render: {
-        ...(draftConfig.render ?? {}),
-        default_hashtags: parseHashtags(hashtagsText),
-      },
+      render: effectiveRender,
     };
     const baseDiffs = countDiffs(baseConfig, effectiveDraft);
     const baseTagsText = getStringList(baseConfig, 'render', 'default_hashtags');
     const tagsRawDirty = hashtagsText !== baseTagsText;
-    if (baseDiffs === 0 && tagsRawDirty) return 1;
+    const gpuRawDirty = gpuDevicesText.trim() !== formatGpuDevices(baseConfig);
+    if (baseDiffs === 0 && (tagsRawDirty || gpuRawDirty || !gpuDevicesValidation.valid)) return 1;
     return baseDiffs;
-  }, [baseConfig, draftConfig, hashtagsText]);
+  }, [baseConfig, draftConfig, hashtagsText, gpuDevicesText, gpuDevicesValidation]);
 
   const handleDiscard = () => {
     setDraftConfig(deepClone(baseConfig));
     setHashtagsText(getStringList(baseConfig, 'render', 'default_hashtags'));
+    setGpuDevicesText(formatGpuDevices(baseConfig));
     setSaveNotice(null);
   };
 
   const handleSave = async () => {
     setSaveNotice(null);
+    const gpuCheck = validateGpuDevices(gpuDevicesText);
+    if (!gpuCheck.valid) {
+      setSaveNotice({
+        type: 'err',
+        text: gpuCheck.error || 'GPU Devices must be "auto" or comma-separated non-negative indices (e.g. "0, 1").',
+      });
+      return;
+    }
     const parsedHashtags = parseHashtags(hashtagsText);
+    const parsedGpuDevices = gpuCheck.devices;
     const committedDraft: ConfigRecord = {
       ...draftConfig,
       render: {
         ...(draftConfig.render ?? {}),
         default_hashtags: parsedHashtags,
+        gpu_devices: parsedGpuDevices,
       },
     };
     setDraftConfig(committedDraft);
     setHashtagsText(parsedHashtags.join(', '));
+    setGpuDevicesText(parsedGpuDevices.length > 0 ? parsedGpuDevices.join(', ') : 'auto');
 
     if (demoMode) {
       setSaveNotice({
@@ -269,6 +370,7 @@ export default function SettingsStatusView({ demoMode }: SettingsStatusViewProps
         setBaseConfig(deepClone(data.config));
         setDraftConfig(deepClone(data.config));
         setHashtagsText(getStringList(data.config, 'render', 'default_hashtags'));
+        setGpuDevicesText(formatGpuDevices(data.config));
       } else {
         setBaseConfig(deepClone(committedDraft));
       }
@@ -389,7 +491,12 @@ export default function SettingsStatusView({ demoMode }: SettingsStatusViewProps
             <button
               type="button"
               onClick={() => void handleSave()}
-              disabled={saving || loading || (meta !== null && !meta.config_writable && !demoMode)}
+              disabled={
+                saving ||
+                loading ||
+                !gpuDevicesValidation.valid ||
+                (meta !== null && !meta.config_writable && !demoMode)
+              }
               className="btn-primary inline-flex h-9 items-center gap-2 rounded-lg px-4 text-xs font-semibold sm:text-sm"
             >
               {saving ? (
@@ -560,7 +667,7 @@ export default function SettingsStatusView({ demoMode }: SettingsStatusViewProps
                   2. Video & Audio Output
                 </h3>
                 <p className="text-xs text-[var(--color-text-muted)]">
-                  Resolution, GPU encoder, loudness mastering (-14 LUFS), render workers, hashtags, and sponsor watermark
+                  Resolution, output codec, renderer profile, GPU encoders, loudness mastering (-14 LUFS), workers, hashtags, and sponsor watermark
                 </p>
               </div>
 
@@ -653,6 +760,38 @@ export default function SettingsStatusView({ demoMode }: SettingsStatusViewProps
 
                 <label className="space-y-1">
                   <span className="block text-xs font-medium text-[var(--color-text-secondary)]">
+                    Output Codec
+                  </span>
+                  <select
+                    value={getStr(draftConfig, 'render', 'codec', 'h264')}
+                    onChange={(e) => updateField('render', 'codec', e.target.value)}
+                    className="studio-select font-mono text-xs"
+                  >
+                    <option value="h264">h264 (Universal H.264)</option>
+                    <option value="hevc">hevc (H.265 High-Efficiency)</option>
+                    <option value="av1">av1 (AV1 RTX 40/50)</option>
+                  </select>
+                </label>
+
+                <label className="space-y-1">
+                  <span className="block text-xs font-medium text-[var(--color-text-secondary)]">
+                    Renderer Profile
+                  </span>
+                  <select
+                    value={getStr(draftConfig, 'render', 'renderer_profile', 'auto')}
+                    onChange={(e) => updateField('render', 'renderer_profile', e.target.value)}
+                    className="studio-select font-mono text-xs"
+                  >
+                    <option value="auto">auto (Auto GTX/RTX)</option>
+                    <option value="balanced">balanced</option>
+                    <option value="quality">quality</option>
+                    <option value="speed">speed</option>
+                    <option value="legacy">legacy</option>
+                  </select>
+                </label>
+
+                <label className="space-y-1">
+                  <span className="block text-xs font-medium text-[var(--color-text-secondary)]">
                     Primary Video Encoder
                   </span>
                   <select
@@ -660,13 +799,24 @@ export default function SettingsStatusView({ demoMode }: SettingsStatusViewProps
                     onChange={(e) => updateField('render', 'encoder', e.target.value)}
                     className="studio-select font-mono text-xs"
                   >
-                    <option value="auto">auto (detect GPU)</option>
-                    <option value="h264_nvenc">h264_nvenc (NVIDIA)</option>
-                    <option value="h264_videotoolbox">h264_videotoolbox (Apple)</option>
-                    <option value="h264_amf">h264_amf (AMD Windows)</option>
+                    <option value="auto">auto (detect GPU & codec)</option>
+                    <option value="h264_nvenc">h264_nvenc (NVIDIA NVENC)</option>
+                    <option value="hevc_nvenc">hevc_nvenc (NVIDIA NVENC)</option>
+                    <option value="av1_nvenc">av1_nvenc (NVIDIA NVENC)</option>
+                    <option value="h264_videotoolbox">h264_videotoolbox (Apple VideoToolbox)</option>
+                    <option value="hevc_videotoolbox">hevc_videotoolbox (Apple VideoToolbox)</option>
+                    <option value="h264_amf">h264_amf (AMD AMF)</option>
+                    <option value="hevc_amf">hevc_amf (AMD AMF)</option>
+                    <option value="av1_amf">av1_amf (AMD AMF)</option>
                     <option value="h264_qsv">h264_qsv (Intel QSV)</option>
+                    <option value="hevc_qsv">hevc_qsv (Intel QSV)</option>
+                    <option value="av1_qsv">av1_qsv (Intel QSV)</option>
                     <option value="h264_vaapi">h264_vaapi (Linux VAAPI)</option>
+                    <option value="hevc_vaapi">hevc_vaapi (Linux VAAPI)</option>
+                    <option value="av1_vaapi">av1_vaapi (Linux VAAPI)</option>
                     <option value="libx264">libx264 (CPU)</option>
+                    <option value="libx265">libx265 (CPU)</option>
+                    <option value="libsvtav1">libsvtav1 (CPU)</option>
                   </select>
                 </label>
 
@@ -679,10 +829,47 @@ export default function SettingsStatusView({ demoMode }: SettingsStatusViewProps
                     onChange={(e) => updateField('render', 'fallback_encoder', e.target.value)}
                     className="studio-select font-mono text-xs"
                   >
-                    <option value="libx264">libx264</option>
-                    <option value="h264_vaapi">h264_vaapi</option>
-                    <option value="h264_qsv">h264_qsv</option>
+                    <option value="libx264">libx264 (CPU)</option>
+                    <option value="libx265">libx265 (CPU)</option>
+                    <option value="libsvtav1">libsvtav1 (CPU)</option>
+                    <option value="h264_nvenc">h264_nvenc (NVIDIA)</option>
+                    <option value="h264_vaapi">h264_vaapi (Linux VAAPI)</option>
+                    <option value="h264_qsv">h264_qsv (Intel QSV)</option>
                   </select>
+                </label>
+
+                <label className="space-y-1">
+                  <span className="block text-xs font-medium text-[var(--color-text-secondary)]">
+                    GPU Devices
+                  </span>
+                  <input
+                    type="text"
+                    value={gpuDevicesText}
+                    aria-invalid={!gpuDevicesValidation.valid}
+                    onChange={(e) => setGpuDevicesText(e.target.value)}
+                    onBlur={() => {
+                      const checked = validateGpuDevices(gpuDevicesText);
+                      if (!checked.valid) return;
+                      updateField('render', 'gpu_devices', checked.devices);
+                      setGpuDevicesText(
+                        checked.devices.length > 0 ? checked.devices.join(', ') : 'auto'
+                      );
+                    }}
+                    placeholder="auto or 0, 1"
+                    className={`studio-input font-mono text-xs tabular ${
+                      !gpuDevicesValidation.valid
+                        ? '!border-[var(--color-down-border)] bg-[var(--color-down-soft)]/40'
+                        : ''
+                    }`}
+                  />
+                  {gpuDevicesValidation.error && (
+                    <span
+                      role="alert"
+                      className="block font-mono text-[11px] leading-snug text-[var(--color-down-text)]"
+                    >
+                      {gpuDevicesValidation.error}
+                    </span>
+                  )}
                 </label>
 
                 <label className="space-y-1">

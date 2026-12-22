@@ -253,6 +253,51 @@ export interface ConfigSaveResponse {
   error?: string;
 }
 
+export type RenderCodec = 'h264' | 'hevc' | 'av1';
+
+export type RendererProfile = 'auto' | 'balanced' | 'quality' | 'speed' | 'legacy';
+
+export interface NvidiaGpuInfo {
+  index: number;
+  name: string;
+  compute_cap: string;
+  vram_mb: number;
+  driver_version: string;
+  architecture: string;
+  tier: string;
+  nvenc_gen: number;
+  nvenc_engines: number;
+  supports_hevc: boolean;
+  supports_av1: boolean;
+  supports_bframes_hint?: boolean;
+  recommended_max_sessions: number;
+}
+
+export interface GpuCudaDetail {
+  cuda?: boolean;
+  gpu?: string | null;
+  torch?: string;
+  torch_device?: string;
+  gpus?: NvidiaGpuInfo[];
+  gpu_count?: number;
+  primary_tier?: string;
+  driver_version?: string;
+}
+
+export interface VideoEncoderDetail {
+  best_encoder?: string;
+  configured_encoder?: string;
+  available_encoders?: string[];
+  configured_codec?: string;
+  configured_profile?: string;
+  configured_gpu_devices?: number[];
+  nvenc_gen?: number;
+  nvenc_engines?: number;
+  supported_codecs?: string[];
+  recommended_max_workers?: number;
+  gpus?: NvidiaGpuInfo[];
+}
+
 export interface SystemComponentStatus {
   id: string;
   category: 'services' | 'hardware' | 'tools' | 'storage';
